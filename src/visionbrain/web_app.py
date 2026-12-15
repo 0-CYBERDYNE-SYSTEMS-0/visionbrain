@@ -920,18 +920,22 @@ def _build_coco_zip_export(
         "annotations": annotations,
         "categories": categories,
     }
-    class_names_doc = {
+    dataset_manifest = {
         "classes": classes,
         "id_to_name": {str(cid): name for name, cid in cat_map.items()},
-        "num_classes": len(classes),
+        "count": len(classes),
         "num_annotations": len(annotations),
+        "num_images": len(images),
+        "license": "Apache-2.0",
+        "zero_agpl": True,
     }
     readme = (
         "VisionBrain v2 — Apache-2.0 RF-DETR Fine-Tuning Export (COCO 1.0)\n"
         "==================================================================\n\n"
         "Contents:\n"
         "  - _annotations.coco.json : Standard COCO 1.0 annotations\n"
-        "  - class_names.json       : Ordered class list and category id map\n\n"
+        "  - class_names.json       : Flat JSON list of class names (RF-DETR compatible)\n"
+        "  - dataset_manifest.json  : Category id map, counts, and license metadata\n\n"
         "Google Colab Quickstart (RF-DETR, Apache-2.0 licensed):\n"
         "  1. Extract this archive into dataset/train/ (and place matching\n"
         "     frame_XXXXXX.jpg images alongside _annotations.coco.json).\n"
@@ -946,7 +950,8 @@ def _build_coco_zip_export(
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("_annotations.coco.json", json.dumps(coco, indent=2))
-        zf.writestr("class_names.json", json.dumps(class_names_doc, indent=2))
+        zf.writestr("class_names.json", json.dumps(classes, indent=2))
+        zf.writestr("dataset_manifest.json", json.dumps(dataset_manifest, indent=2))
         zf.writestr("README_COLAB.txt", readme)
     return out.getvalue()
 

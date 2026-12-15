@@ -111,6 +111,189 @@ class TestDesktopCockpitV2HTML:
         finally:
             tmp_js.unlink(missing_ok=True)
 
+    def test_adaptive_protocol_pinned_exclude_and_intent_reset(self, html: str):
+        send_fn = html.split("function sendAdaptive", 1)[1].split("function adaptiveExcludeTarget", 1)[0]
+        assert "payload.pinned_exclude = LIVE.adaptive.excluded" in send_fn
+        assert "payload.excluded" not in send_fn
+
+        render_fn = html.split("function renderAdaptiveStatus", 1)[1].split("function syncAdaptiveUi", 1)[0]
+        assert "Array.isArray(msg.pinned_exclude)" in render_fn
+        assert "LIVE.adaptive.excluded = msg.pinned_exclude.slice()" in render_fn
+
+        preset_fn = html.split("function adaptivePreset", 1)[1].split("function adaptiveToggle", 1)[0]
+        assert "LIVE.adaptive.excluded = []" in preset_fn
+        toggle_fn = html.split("function adaptiveToggle", 1)[1].split("function sendAdaptive", 1)[0]
+        assert "LIVE.adaptive.excluded = []" in toggle_fn
+
+    def test_hub_conf_and_masks_preserve_adaptive_v2(self, html: str):
+        thresh_fn = html.split("function liveThresholdChange", 1)[1].split("function liveStreamChange", 1)[0]
+        assert "LIVE.adaptive.enabled" in thresh_fn
+        assert "preserve_adaptive: true" in thresh_fn
+        preserve_call = thresh_fn.split("preserve_adaptive: true", 1)[0].rsplit("liveSend(", 1)[-1]
+        assert "prompts:" not in preserve_call
+
+        masks_fn = html.split("function liveMasksChange", 1)[1].split("function livePromptsNorm", 1)[0]
+        assert "LIVE.adaptive.enabled" in masks_fn
+        assert "preserve_adaptive = true" in masks_fn
+        assert "set_task" in masks_fn
+        assert "LIVE.mode !== 'hub'" in masks_fn
+
+    def test_event_normalization_and_visible_hub_alerts(self, html: str):
+        event_case = html.split("case 'event':", 1)[1].split("case 'capture':", 1)[0]
+        assert "const ev = msg.event || msg;" in event_case
+        assert "ev.detail || (ev.data && ev.data.message) || ''" in event_case
+        assert "ev.kind === 'adaptive_alert'" in event_case
+        assert "log(" in event_case
+        assert "'adapt-alert'" in event_case
+        assert "'adapt-status'" in event_case
+        # Ensure #adapt-alert is inside #adapt-status and outside #live-zones-fold
+        adapt_card = html.split('id="adapt-status"', 1)[1].split('</div>\n        </div>', 1)[0]
+        assert 'id="adapt-alert"' in adapt_card
+        assert html.index('id="adapt-alert"') < html.index('id="live-zones-fold"')
+
+    def test_feed_entry_link_hardening(self, html: str):
+        feed_fn = html.split("function feedEntry", 1)[1].split("function liveEventFeed", 1)[0]
+        assert "a.rel = 'noopener noreferrer'" in feed_fn
+        assert "a.target = '_blank'" in feed_fn
+        assert "/^\\/(?!\\/)/" in feed_fn
+        assert "/^https?:\\/\\//i" in feed_fn
+
+    def test_js_behavioral_regression_in_node(self, html: str):
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not installed")
+        m = re.search(r"<script>(.*)</script>", html, re.S)
+        assert m is not None
+        script_src = m.group(1)
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', checked: false, textContent: '', style: {}, children: [],
+    dataset: {}, disabled: false, clientWidth: 640, clientHeight: 360, width: 640, height: 360,
+    className: '',
+    classList: {
+      toggle(c, f) { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+      add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); }
+    },
+    focus() {}, append(...ns) { this.children.push(...ns); }, appendChild(n) { this.children.push(n); return n; },
+    insertBefore(n, ref) { this.children.unshift(n); return n; }, removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); },
+    replaceChildren(...ns) { this.children = [...ns]; }, addEventListener() {},
+    getContext() { return { setTransform() {}, fillRect() {}, drawImage() {}, save() {}, restore() {}, measureText() { return { width: 10 }; }, fillText() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {}, setLineDash() {} }; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 640, height: 360 }; },
+    get firstChild() { return this.children[0] || null; },
+    get lastChild() { return this.children[this.children.length - 1] || null; },
+  };
+}
+
+const els = {};
+const getEl = (id) => (els[id] ||= makeEl(id));
+const sent = [];
+const ctx = {
+  console, Math, Date, JSON, Array, Object, Set, Number, String, Boolean, RegExp, Error, Promise,
+  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  requestAnimationFrame: () => 1, Uint8Array, DataView, Blob: class {}, FormData: class {}, URLSearchParams,
+  WebSocket: { OPEN: 1 },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  location: { hostname: '127.0.0.1', protocol: 'http:', host: '127.0.0.1:8000', search: '' },
+  document: {
+    body: makeEl('body', 'body'),
+    getElementById: getEl,
+    createElement: (tag) => makeEl('', tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    createDocumentFragment: () => makeEl('frag'),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  },
+  window: { devicePixelRatio: 1, addEventListener() {} },
+};
+vm.createContext(ctx);
+vm.runInContext(script_src + '\n;this.__test = { LIVE, sendAdaptive, renderAdaptiveStatus, adaptivePreset, adaptiveToggle, adaptiveExcludeTarget, liveThresholdChange, liveMasksChange, wireSocket, feedEntry };', ctx);
+const T = ctx.__test;
+
+// Attach mock OPEN websocket
+const mockWs = { readyState: 1, send(s) { sent.push(JSON.parse(s)); } };
+T.LIVE.ws = mockWs; T.LIVE.connected = true; T.LIVE.mode = 'hub';
+T.wireSocket(mockWs);
+
+// 1. pinned_exclude & intent reset
+getEl('adapt-intent').value = 'Watch roof damage';
+T.adaptiveToggle();
+assert.strictEqual(sent[0].type, 'set_adaptive');
+assert.strictEqual(JSON.stringify(sent[0].pinned_exclude), '[]');
+assert.strictEqual('excluded' in sent[0], false);
+
+T.renderAdaptiveStatus({ enabled: true, state: 'active', targets: ['shingle', 'chimney'], pinned_exclude: ['cloud'] });
+assert.strictEqual(JSON.stringify(T.LIVE.adaptive.excluded), '["cloud"]');
+
+T.adaptiveExcludeTarget('chimney');
+assert.strictEqual(JSON.stringify(sent[1].pinned_exclude), '["cloud","chimney"]');
+
+T.adaptivePreset('Count pallets');
+assert.strictEqual(JSON.stringify(T.LIVE.adaptive.excluded), '[]');
+assert.strictEqual(JSON.stringify(sent[2].pinned_exclude), '[]');
+assert.strictEqual(sent[2].intent, 'Count pallets');
+
+// 2. CONF slider & MASKS toggle preserve adaptive v2 without prompts
+sent.length = 0;
+getEl('live-thresh').value = '0.42';
+getEl('live-masks').checked = true;
+getEl('live-prompts').value = 'person, car';
+T.liveThresholdChange();
+assert.strictEqual(sent.length, 1);
+assert.strictEqual(sent[0].type, 'set_prompts');
+assert.strictEqual(sent[0].preserve_adaptive, true);
+assert.strictEqual(sent[0].threshold, 0.42);
+assert.strictEqual(sent[0].task, 'segment');
+assert.strictEqual('prompts' in sent[0], false);
+
+sent.length = 0;
+getEl('live-masks').checked = false;
+T.liveMasksChange();
+const sp = sent.find(m => m.type === 'set_prompts');
+assert.ok(sp);
+assert.strictEqual(sp.preserve_adaptive, true);
+assert.strictEqual(sp.task, 'detect');
+assert.strictEqual('prompts' in sp, false);
+
+// 3. Hub flat event adaptive_alert normalization & visibility
+mockWs.onmessage({ data: JSON.stringify({ type: 'event', kind: 'adaptive_alert', severity: 'advisory', data: { message: 'Missing shingles on ridge' } }) });
+assert.strictEqual(getEl('adapt-status').style.display, 'block');
+assert.strictEqual(getEl('adapt-alert').style.display, 'block');
+assert.ok(getEl('adapt-alert').textContent.includes('Missing shingles on ridge'));
+assert.ok(getEl('ops-log').children.some(c => c.textContent.includes('Missing shingles on ridge')));
+
+// 4. Link hardening in feedEntry
+getEl('live-events').children = [];
+T.feedEntry('bad js', 'javascript:alert(1)');
+T.feedEntry('bad proto-rel', '//evil.example/x');
+T.feedEntry('good rel', '/api/clip/1.mp4');
+const rows = getEl('live-events').children;
+assert.strictEqual(rows.length, 3);
+// newest first: good rel has <a> with rel='noopener noreferrer' and target='_blank'
+const goodAnchor = rows[0].children[0].children[0];
+assert.strictEqual(goodAnchor.tagName, 'A');
+assert.strictEqual(goodAnchor.target, '_blank');
+assert.strictEqual(goodAnchor.rel, 'noopener noreferrer');
+assert.strictEqual(goodAnchor.href, '/api/clip/1.mp4');
+// bad entries produced plain text (no <a> children)
+assert.strictEqual(rows[1].children[0].children.length, 0);
+assert.strictEqual(rows[2].children[0].children.length, 0);
+console.log('JS_BEHAVIORAL_OK');
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(f"const script_src = {json.dumps(script_src)};\n" + harness)
+            tmp_js = Path(fh.name)
+        try:
+            proc = subprocess.run([node, str(tmp_js)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"Node behavioral test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+            assert "JS_BEHAVIORAL_OK" in proc.stdout
+        finally:
+            tmp_js.unlink(missing_ok=True)
+
 
 class TestWebAppHardening:
     """Verify web_app.py cleanup, chunked upload, bounded logs, and event-driven SSE."""
@@ -296,10 +479,21 @@ class TestDatasetExportV2:
             assert r.headers["content-type"] == "application/zip"
             with zipfile.ZipFile(io.BytesIO(r.content), "r") as zf:
                 names = set(zf.namelist())
-                assert names == {"_annotations.coco.json", "class_names.json", "README_COLAB.txt"}
+                assert names == {
+                    "_annotations.coco.json",
+                    "class_names.json",
+                    "dataset_manifest.json",
+                    "README_COLAB.txt",
+                }
                 coco = json.loads(zf.read("_annotations.coco.json"))
-                cls_doc = json.loads(zf.read("class_names.json"))
+                cls_names = json.loads(zf.read("class_names.json"))
+                manifest = json.loads(zf.read("dataset_manifest.json"))
                 readme = zf.read("README_COLAB.txt").decode("utf-8")
+                extract_dir = tmp_path / "extracted_coco"
+                extract_dir.mkdir()
+                zf.extract("class_names.json", extract_dir)
+
+            from visionbrain.rfdetr_inference import _read_class_names
 
             assert coco["info"]["version"] == "1.0"
             assert coco["licenses"][0]["name"] == "Apache-2.0"
@@ -312,8 +506,16 @@ class TestDatasetExportV2:
             assert ann0["bbox"] == [100.0, 50.0, 200.0, 150.0]
             assert ann0["area"] == 30000.0
             assert ann0["iscrowd"] == 0
-            assert cls_doc["classes"] == ["roof_damage"]
-            assert cls_doc["id_to_name"] == {"1": "roof_damage"}
+            # class_names.json MUST be a flat JSON list[str] compatible with RF-DETR loaders
+            assert isinstance(cls_names, list)
+            assert all(isinstance(c, str) for c in cls_names)
+            assert cls_names == ["roof_damage"]
+            assert _read_class_names(extract_dir) == ["roof_damage"]
+            # Extra metadata lives in dataset_manifest.json
+            assert manifest["id_to_name"] == {"1": "roof_damage"}
+            assert manifest["count"] == 1
+            assert manifest["license"] == "Apache-2.0"
+            assert manifest["zero_agpl"] is True
             assert "rfdetr" in readme.lower()
             assert "agpl" not in readme.lower()
             assert "ultralytics" not in readme.lower()

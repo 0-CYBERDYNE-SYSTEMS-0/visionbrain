@@ -208,11 +208,11 @@ kbd{background:var(--canvas);border:1px solid var(--rule-strong);border-radius:2
       <div class="cfg-pane active" id="cfg-live">
         <div class="card auto-card">
           <div class="card-h"><strong>AUTO · ADAPTIVE MISSION v2</strong><span id="adapt-meta" class="hint">off</span></div>
-          <div class="row nowrap"><input type="text" id="adapt-intent" placeholder="Watch for roof damage…"><button id="btn-adapt-toggle" class="btn primary" onclick="adaptiveToggle()">AUTO</button></div>
+          <div class="row nowrap"><input type="text" id="adapt-intent" placeholder="Watch for roof damage…" onkeydown="if(event.key==='Enter'){if(LIVE.adaptive.enabled)sendAdaptive(true);else adaptiveToggle();}"><button id="btn-adapt-toggle" class="btn primary" onclick="adaptiveToggle()">AUTO</button></div>
           <div class="row">
             <button class="pill" onclick="adaptivePreset('Watch for roof damage and missing shingles')">Roof damage</button><button class="pill" onclick="adaptivePreset('Count pallets and safety vests')">Pallets &amp; vests</button><button class="pill" onclick="adaptivePreset('Perimeter intrusion: people and vehicles')">Perimeter</button><button class="pill" onclick="adaptivePreset('Count livestock, gates, and fence breaks')">Livestock</button>
           </div>
-          <div id="adapt-status" style="display:none"><div class="hint" id="adapt-reason"></div><div class="row" id="adapt-targets" style="margin-top:4px"></div></div>
+          <div id="adapt-status" style="display:none"><div class="hint" id="adapt-reason"></div><div class="hint" id="adapt-alert" style="display:none;margin-top:4px;padding:3px 6px;border:1px solid rgba(208,147,86,.45);border-radius:2px;color:var(--warn);background:var(--canvas)"></div><div class="row" id="adapt-targets" style="margin-top:4px"></div></div>
         </div>
 
         <div class="card">
@@ -355,7 +355,7 @@ const S = {
 const LIVE = {
   ws: null, connected: false, manualClose: false, reconnectTimer: null, mode: 'hub', pendingStart: null, engineRunning: false,
   engines: { sam: true, falcon: false, lfm: false, detr: false, validate: 'soft' }, vlm: 'gemma',
-  adaptive: { enabled: false, intent: '', state: 'off', targets: [], excluded: [], reason: '', provider: '', latency_ms: null },
+  adaptive: { enabled: false, intent: '', state: 'off', targets: [], excluded: [], reason: '', provider: '', latency_ms: null, alert: '' },
   layers: Object.assign({}, LAYERS_DEF, loadJson(LAYERS_KEY, {})),
   presets: Array.isArray(loadJson(PRESETS_KEY, null)) ? loadJson(PRESETS_KEY, PRESETS_DEF) : [...PRESETS_DEF],
   presetIdx: -1, paused: false, pausedPrompts: '', lastDets: [], lastDetsAt: 0,
@@ -801,7 +801,18 @@ function wireSocket(ws) {
         if (msg.note) liveStatus(msg.note); break;
       case 'error': liveAskEnd(); liveStatus('✗ ' + (msg.error || msg.note || msg.message || 'error')); break;
       case 'engine_stopped': liveSetRunning(false); LIVE.lastFrameAt = null; liveStallShow(false); liveStageNote('engine stopped — press ▶ start'); break;
-      case 'event': liveEventFeed(msg.event || {}); break;
+      case 'event': {
+        const ev = msg.event || msg;
+        const detail = ev.detail || (ev.data && ev.data.message) || '';
+        liveEventFeed(ev, detail);
+        if (ev.kind === 'adaptive_alert' || LIVE.mode === 'hub') {
+          const text = `⚑ ${ev.kind || 'event'}${ev.zone ? ' · ' + ev.zone : ''}${detail ? ' — ' + detail : ''}`;
+          log(text, ev.severity === 'critical' ? 'e' : 'w');
+          LIVE.adaptive.alert = detail || (ev.kind || 'alert');
+          txt('adapt-alert', `⚑ ${LIVE.adaptive.alert}`); vis('adapt-alert', 'block'); vis('adapt-status', 'block');
+        }
+        break;
+      }
       case 'capture': liveCaptureFeed(msg.clip || {}); break;
     }
   };
@@ -865,15 +876,19 @@ function liveStartToggle() {
 function liveEngineFree() { if (!liveSend({ type: 'shutdown' })) liveStatus('✗ not connected'); }
 
 // Adaptive Mission v2
-function adaptivePreset(t) { g('adapt-intent').value = t; LIVE.adaptive.intent = t; if (LIVE.adaptive.enabled) sendAdaptive(true); }
+function adaptivePreset(t) { g('adapt-intent').value = t; LIVE.adaptive.excluded = []; LIVE.adaptive.alert = ''; LIVE.adaptive.intent = t; if (LIVE.adaptive.enabled) sendAdaptive(true); }
 function adaptiveToggle() {
   const next = !LIVE.adaptive.enabled, intent = g('adapt-intent').value.trim();
   if (next && !intent) { g('adapt-intent').focus(); liveStatus('enter a mission intent first'); return; }
+  if (intent !== LIVE.adaptive.intent) { LIVE.adaptive.excluded = []; LIVE.adaptive.alert = ''; }
+  if (!next) LIVE.adaptive.alert = '';
   LIVE.adaptive.enabled = next; LIVE.adaptive.intent = intent; sendAdaptive(next);
 }
 function sendAdaptive(enabled) {
-  const payload = { type: 'set_adaptive', enabled: !!enabled, intent: g('adapt-intent').value.trim(), provider: 'auto' };
-  if (LIVE.adaptive.excluded.length) payload.excluded = LIVE.adaptive.excluded;
+  const intent = g('adapt-intent').value.trim();
+  if (intent !== LIVE.adaptive.intent) { LIVE.adaptive.intent = intent; LIVE.adaptive.excluded = []; LIVE.adaptive.alert = ''; }
+  const payload = { type: 'set_adaptive', enabled: !!enabled, intent, provider: 'auto' };
+  payload.pinned_exclude = LIVE.adaptive.excluded;
   if (!liveSend(payload)) { liveStatus('✗ connect to hub for AUTO'); LIVE.adaptive.enabled = false; }
   syncAdaptiveUi();
 }
@@ -884,12 +899,16 @@ function adaptiveExcludeTarget(target) {
 }
 function renderAdaptiveStatus(msg) {
   if (typeof msg.enabled === 'boolean') LIVE.adaptive.enabled = msg.enabled;
+  if (Array.isArray(msg.pinned_exclude)) LIVE.adaptive.excluded = msg.pinned_exclude.slice();
+  if (Array.isArray(msg.alerts) && msg.alerts.length) LIVE.adaptive.alert = String(msg.alerts[msg.alerts.length - 1] || '');
   LIVE.adaptive.state = msg.state || (LIVE.adaptive.enabled ? 'active' : 'off');
   LIVE.adaptive.targets = Array.isArray(msg.targets) ? msg.targets : (Array.isArray(msg.prompts) ? msg.prompts : LIVE.adaptive.targets);
   LIVE.adaptive.reason = msg.reason || ''; LIVE.adaptive.provider = msg.provider || ''; LIVE.adaptive.latency_ms = msg.latency_ms ?? null;
   syncAdaptiveUi();
-  vis('adapt-status', (LIVE.adaptive.enabled || LIVE.adaptive.targets.length || LIVE.adaptive.reason) ? 'block' : 'none');
+  vis('adapt-status', (LIVE.adaptive.enabled || LIVE.adaptive.targets.length || LIVE.adaptive.reason || LIVE.adaptive.alert) ? 'block' : 'none');
   txt('adapt-reason', [LIVE.adaptive.state, LIVE.adaptive.provider, LIVE.adaptive.latency_ms != null ? `${Math.round(LIVE.adaptive.latency_ms)}ms` : '', LIVE.adaptive.reason].filter(Boolean).join(' · '));
+  vis('adapt-alert', LIVE.adaptive.alert ? 'block' : 'none');
+  if (LIVE.adaptive.alert) txt('adapt-alert', `⚑ ${LIVE.adaptive.alert}`);
   const wrap = g('adapt-targets'); wrap.textContent = '';
   for (const t of LIVE.adaptive.targets) {
     const p = mk('span', 'pill on'), x = mk('button', 'x', '×'); x.title = `Exclude ${t}`; x.onclick = () => adaptiveExcludeTarget(t);
@@ -917,7 +936,13 @@ function syncEngineButtons() { ['sam','falcon','lfm','detr'].forEach(k => g('liv
 function liveSyncEngineToHub() { if (LIVE.mode === 'hub') liveSend({ type: 'set_engine', sam: LIVE.engines.sam, falcon: LIVE.engines.falcon, lfm: LIVE.engines.lfm, detr: LIVE.engines.detr, validate: LIVE.engines.validate }); }
 function liveSyncHubConfig() { liveSyncEngineToHub(); if (g('live-prompts').value.trim()) liveApplyPrompts(); liveSend({ type: 'set_vlm', model: g('live-vlm').value }); if (LIVE.adaptive.enabled) sendAdaptive(true); }
 function liveVlmChange() { LIVE.vlm = g('live-vlm').value; txt('vlm-chip', `vlm: ${LIVE.vlm}`); liveSend({ type: 'set_vlm', model: LIVE.vlm }); }
-function liveThresholdChange() { const th = parseFloat(g('live-thresh').value); LIVE.mode === 'hub' ? liveApplyPrompts() : (LIVE.engineRunning && liveSend({ type: 'set_threshold', threshold: th })); }
+function liveThresholdChange() {
+  const th = parseFloat(g('live-thresh').value);
+  if (LIVE.mode === 'hub') {
+    if (LIVE.adaptive.enabled) liveSend({ type: 'set_prompts', task: g('live-masks').checked ? 'segment' : 'detect', threshold: th, preserve_adaptive: true });
+    else liveApplyPrompts();
+  } else if (LIVE.engineRunning) liveSend({ type: 'set_threshold', threshold: th });
+}
 function liveStreamChange() { if (LIVE.engineRunning) liveSend({ type: 'set_stream', jpeg_quality: parseInt(g('live-jpeg-q').value, 10), send_width: parseInt(g('live-send-w').value, 10) }); }
 function livePauseToggle() {
   LIVE.paused = !LIVE.paused; const b = g('live-pause'); b.textContent = LIVE.paused ? '▶ RESUME' : '⏸ PAUSE'; b.classList.toggle('primary', LIVE.paused);
@@ -932,7 +957,9 @@ function liveMasksChange() {
   if (LIVE.mode === 'local' && !LIVE.engineRunning) return;
   liveSend({ type: 'set_task', task: on ? 'segment' : 'detect' });
   if (LIVE.mode !== 'hub') return;
-  liveSend({ type: 'set_prompts', prompts: splitPrompts(g('live-prompts').value), task: on ? 'segment' : 'detect', threshold: parseFloat(g('live-thresh').value) });
+  const msg = { type: 'set_prompts', task: on ? 'segment' : 'detect', threshold: parseFloat(g('live-thresh').value) };
+  if (LIVE.adaptive.enabled) msg.preserve_adaptive = true; else msg.prompts = splitPrompts(g('live-prompts').value);
+  liveSend(msg);
 }
 function livePromptsNorm(t) { return String(t || '').replace(/,/g, ' ').replace(/\s+/g, ' ').trim(); }
 function livePresetsRender() {
@@ -1033,11 +1060,12 @@ function feedEntry(text, href) {
   const feed = g('live-events'); if (!feed) return;
   const row = mk('div'), left = mk('span'), ts = mk('span', '', new Date().toLocaleTimeString());
   row.style.cssText = 'display:flex;justify-content:space-between;gap:6px;padding:2px 0'; ts.style.color = 'var(--ink-4)';
-  if (href) { const a = mk('a', '', '▶ clip '); a.href = withToken(href); a.target = '_blank'; a.style.color = 'var(--accent)'; left.append(a, document.createTextNode(text)); }
+  const safeHref = typeof href === 'string' && (/^\/(?!\/)/.test(href) || /^https?:\/\//i.test(href)) ? href : '';
+  if (safeHref) { const a = mk('a', '', '▶ clip '); a.href = safeHref.startsWith('/') ? withToken(safeHref) : safeHref; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.style.color = 'var(--accent)'; left.append(a, document.createTextNode(text)); }
   else left.textContent = text;
   row.append(left, ts); feed.insertBefore(row, feed.firstChild); while (feed.children.length > 10) feed.removeChild(feed.lastChild); feed.style.display = 'block';
 }
-function liveEventFeed(ev) { feedEntry(`⚑ ${ev.kind || 'event'}${ev.zone ? ' · ' + ev.zone : ''}${ev.detail ? ' — ' + ev.detail : ''}`, null); }
+function liveEventFeed(ev, detail) { const d = detail != null ? detail : (ev.detail || (ev.data && ev.data.message) || ''); feedEntry(`⚑ ${ev.kind || 'event'}${ev.zone ? ' · ' + ev.zone : ''}${d ? ' — ' + d : ''}`, null); }
 function liveCaptureFeed(clip) { feedEntry(clip.kind || 'clip', clip.url || null); }
 function liveSnapshot() { const a = document.createElement('a'); a.href = canvas.toDataURL('image/png'); a.download = `visionbrain-snap-${Date.now()}.png`; a.click(); log('Snapshot PNG saved.', 'h'); }
 const REC = { mr: null, chunks: [], tick: null, start: 0 };
