@@ -8,14 +8,18 @@ Launch: python -m visionbrain ui
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import json
-import os
+import re
 import sys
 import tempfile
 import time
 import uuid
+import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -85,6 +89,28 @@ app.include_router(_live_router)
 # ── Job store ──────────────────────────────────────────────────────────────────
 _jobs: dict[str, dict] = {}
 _MAX_JOBS_REMEMBERED = 200  # finished jobs evicted (oldest first) past this cap
+_MAX_JOB_OUTPUT_LINES = 2000  # per-job stdout cap to bound memory
+_UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming upload chunks
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _notify_job(job: dict) -> None:
+    """Wake all SSE stream listeners watching *job* (broadcast event swap)."""
+    ev = job.get("_event")
+    job["_event"] = asyncio.Event()
+    if ev is not None:
+        ev.set()
+
+
+def _append_job_output(job: dict, line: str) -> None:
+    """Append a stdout line to *job*, keeping memory bounded at 2,000 lines."""
+    out = job["output"]
+    out.append(line)
+    overflow = len(out) - _MAX_JOB_OUTPUT_LINES
+    if overflow > 0:
+        del out[:overflow]
+        job["_output_dropped"] = job.get("_output_dropped", 0) + overflow
+    _notify_job(job)
 
 
 def _new_job(kind: str) -> dict:
@@ -93,7 +119,8 @@ def _new_job(kind: str) -> dict:
     job = dict(id=jid, kind=kind, status="pending",
                 ts=now, started_at=None, ended_at=None,
                 last_heartbeat_at=now, last_output_at=None, phase="pending",
-                output=[], results={}, error=None)
+                output=[], results={}, error=None,
+                _event=asyncio.Event(), _output_dropped=0)
     _jobs[jid] = job
     _prune_jobs()
     return job
@@ -128,6 +155,7 @@ async def _exec(job: dict, cmd: list[str], outputs: dict[str, str]) -> None:
         job["ended_at"] = time.time()
         job["last_heartbeat_at"] = time.time()
         job["error"] = f"launch failed: {exc}"
+        _notify_job(job)
 
 
 async def _exec_run(job: dict, cmd: list[str], outputs: dict[str, str]) -> None:
@@ -137,6 +165,7 @@ async def _exec_run(job: dict, cmd: list[str], outputs: dict[str, str]) -> None:
     job["started_at"] = now
     job["last_heartbeat_at"] = now
     job["phase"] = "running"
+    _notify_job(job)
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -157,7 +186,7 @@ async def _exec_run(job: dict, cmd: list[str], outputs: dict[str, str]) -> None:
                 break
             continue
         job["last_output_at"] = time.time()
-        job["output"].append(raw.decode("utf-8", errors="replace").rstrip())
+        _append_job_output(job, raw.decode("utf-8", errors="replace").rstrip())
 
     await proc.wait()
     job["last_heartbeat_at"] = time.time()
@@ -172,6 +201,7 @@ async def _exec_run(job: dict, cmd: list[str], outputs: dict[str, str]) -> None:
         job["status"] = "error"
         job["phase"] = "error"
         job["error"] = f"exit {proc.returncode}"
+    _notify_job(job)
 
 
 async def _run_queued(job: dict, cmd: list[str], outputs: dict[str, str]) -> int:
@@ -184,8 +214,10 @@ async def _run_queued(job: dict, cmd: list[str], outputs: dict[str, str]) -> int
     """
     queue = _queue()
     job["phase"] = "queued"
+    _notify_job(job)
     position = await queue.acquire(job["id"])
     job["queue_position"] = position
+    _notify_job(job)
     task = asyncio.create_task(_exec(job, cmd, outputs))
     task.add_done_callback(lambda _t: queue.release(job["id"]))
     return position
@@ -309,9 +341,21 @@ async def api_upload(file: UploadFile = File(...)):
     fid  = uuid.uuid4().hex[:8]
     suf  = Path(file.filename or "file").suffix
     dest = UPLOADS / f"{fid}{suf}"
-    data = await file.read()
-    dest.write_bytes(data)
-    return {"file_id": fid, "name": file.filename, "size": len(data), "suffix": suf}
+    total = 0
+    fh = await asyncio.to_thread(dest.open, "wb")
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            await asyncio.to_thread(fh.write, chunk)
+    except Exception:
+        await asyncio.to_thread(fh.close)
+        await asyncio.to_thread(dest.unlink, True)
+        raise
+    await asyncio.to_thread(fh.close)
+    return {"file_id": fid, "name": file.filename, "size": total, "suffix": suf}
 
 
 def _find_upload(fid: str) -> Path:
@@ -603,7 +647,7 @@ async def get_job(jid: str):
     job = _jobs.get(jid)
     if not job:
         raise HTTPException(404)
-    payload = {k: v for k, v in job.items() if k != "_proc"}
+    payload = {k: v for k, v in job.items() if not k.startswith("_")}
     payload["queue_position"] = _job_queue_position(job)
     payload["queued"] = job.get("phase") == "queued"
     return payload
@@ -623,7 +667,8 @@ def _result_path(jid: str, kind: str) -> Path:
 async def get_detections(jid: str):
     path = _result_path(jid, "json")
     try:
-        return json.loads(path.read_text())
+        raw = await asyncio.to_thread(path.read_text)
+        return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise HTTPException(500, f"Invalid detection JSON: {exc}") from exc
 
@@ -631,14 +676,15 @@ async def get_detections(jid: str):
 @app.get("/api/job/{jid}/report")
 async def get_report(jid: str):
     path = _result_path(jid, "report")
-    return {"text": path.read_text()}
+    return {"text": await asyncio.to_thread(path.read_text)}
 
 
 @app.get("/api/job/{jid}/fast")
 async def get_fast(jid: str):
     path = _result_path(jid, "fast_json")
     try:
-        return json.loads(path.read_text())
+        raw = await asyncio.to_thread(path.read_text)
+        return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise HTTPException(500, f"Invalid fast-scan JSON: {exc}") from exc
 
@@ -656,11 +702,19 @@ async def stream_job(jid: str, request: Request):
         while True:
             if await request.is_disconnected():
                 break
+            ev = job.get("_event")
+            if ev is None:
+                ev = asyncio.Event()
+                job["_event"] = ev
             lines = job["output"]
-            if len(lines) > sent:
-                for ln in lines[sent:]:
+            dropped = job.get("_output_dropped", 0)
+            total = dropped + len(lines)
+            if sent < dropped:
+                sent = dropped
+            if total > sent:
+                for ln in lines[sent - dropped:]:
                     yield f"data: {json.dumps({'type':'log','msg':ln})}\n\n"
-                sent = len(lines)
+                sent = total
             now = time.time()
             if now - last_hb_emit >= 1.0:
                 started_at = job.get("started_at") or now
@@ -680,10 +734,287 @@ async def stream_job(jid: str, request: Request):
             if job["status"] in ("done", "error"):
                 yield f"data: {json.dumps({'type':'done','status':job['status'],'results':job['results'],'error':job['error']})}\n\n"
                 break
-            await asyncio.sleep(0.08)
+            wait_s = max(0.05, 1.0 - (time.time() - last_hb_emit))
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=wait_s)
+            except asyncio.TimeoutError:
+                pass
 
     return StreamingResponse(gen(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ── v2 Dataset export (CSV + Apache-2.0 RF-DETR COCO ZIP) ─────────────────────
+def _parse_resolution(meta: dict[str, Any]) -> tuple[int, int]:
+    res = meta.get("resolution")
+    if isinstance(res, str) and "x" in res.lower():
+        parts = res.lower().split("x", 1)
+        try:
+            w, h = int(parts[0].strip()), int(parts[1].strip())
+            if w > 0 and h > 0:
+                return w, h
+        except ValueError:
+            pass
+    try:
+        w = int(meta.get("width") or 0)
+        h = int(meta.get("height") or 0)
+        if w > 0 and h > 0:
+            return w, h
+    except (TypeError, ValueError):
+        pass
+    return 1280, 720
+
+
+def _collect_export_rows(
+    payload: dict[str, Any],
+    min_conf: float,
+    class_filter: set[str],
+) -> tuple[list[dict[str, Any]], int, int]:
+    img_w, img_h = _parse_resolution(payload)
+    rows: list[dict[str, Any]] = []
+
+    def _add_det(det: Any, frame_index: int, timestamp: float) -> None:
+        if not isinstance(det, dict):
+            return
+        label = str(det.get("label") or "object").strip() or "object"
+        try:
+            score = float(det.get("score", 1.0))
+        except (TypeError, ValueError):
+            score = 1.0
+        if score < min_conf:
+            return
+        if class_filter and label.lower() not in class_filter:
+            return
+        raw_box = det.get("bbox_xyxy")
+        is_norm = False
+        if raw_box is None:
+            raw_box = det.get("box")
+            is_norm = (
+                isinstance(raw_box, (list, tuple))
+                and len(raw_box) >= 4
+                and all(isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0 for v in raw_box[:4])
+            )
+        if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+            return
+        try:
+            bx1, by1, bx2, by2 = (float(raw_box[i]) for i in range(4))
+        except (TypeError, ValueError):
+            return
+        if is_norm:
+            bx1, bx2 = bx1 * img_w, bx2 * img_w
+            by1, by2 = by1 * img_h, by2 * img_h
+        x1, x2 = sorted((max(0.0, bx1), max(0.0, bx2)))
+        y1, y2 = sorted((max(0.0, by1), max(0.0, by2)))
+        seg: list[list[float]] = []
+        poly_q16 = det.get("polygon_q16")
+        poly = det.get("polygon")
+        if isinstance(poly_q16, list) and len(poly_q16) >= 6:
+            pts: list[float] = []
+            for i in range(0, len(poly_q16) - 1, 2):
+                pts.append(round((float(poly_q16[i]) / 65535.0) * img_w, 2))
+                pts.append(round((float(poly_q16[i + 1]) / 65535.0) * img_h, 2))
+            seg = [pts]
+        elif isinstance(poly, list) and len(poly) >= 3:
+            pts = []
+            poly_norm = all(
+                isinstance(p, (list, tuple)) and len(p) >= 2 and 0.0 <= float(p[0]) <= 1.0 and 0.0 <= float(p[1]) <= 1.0
+                for p in poly
+            )
+            for p in poly:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    px = float(p[0]) * img_w if poly_norm else float(p[0])
+                    py = float(p[1]) * img_h if poly_norm else float(p[1])
+                    pts.extend((round(px, 2), round(py, 2)))
+            if len(pts) >= 6:
+                seg = [pts]
+        rows.append({
+            "frame_index": int(det.get("frame_index", frame_index)),
+            "timestamp": round(float(det.get("timestamp", timestamp)), 3),
+            "track_id": det.get("track_id", ""),
+            "label": label,
+            "score": round(score, 4),
+            "x1": round(x1, 2),
+            "y1": round(y1, 2),
+            "x2": round(x2, 2),
+            "y2": round(y2, 2),
+            "width": round(max(0.0, x2 - x1), 2),
+            "height": round(max(0.0, y2 - y1), 2),
+            "source": str(det.get("source") or ""),
+            "segmentation": seg,
+        })
+
+    if isinstance(payload.get("frames"), list):
+        for idx, fr in enumerate(payload["frames"]):
+            if not isinstance(fr, dict):
+                continue
+            fi = int(fr.get("frame_index", idx))
+            ts = float(fr.get("timestamp", 0.0))
+            for det in fr.get("detections") or fr.get("items") or []:
+                _add_det(det, fi, ts)
+    elif isinstance(payload.get("items"), list):
+        for idx, item in enumerate(payload["items"]):
+            if isinstance(item, dict) and isinstance(item.get("detections"), list):
+                fi = int(item.get("frame_index", idx))
+                ts = float(item.get("timestamp", 0.0))
+                for det in item["detections"]:
+                    _add_det(det, fi, ts)
+            else:
+                _add_det(item, 0, 0.0)
+    return rows, img_w, img_h
+
+
+def _build_csv_export(rows: list[dict[str, Any]]) -> bytes:
+    buf = io.StringIO()
+    cols = ["frame_index", "timestamp", "track_id", "label", "score",
+            "x1", "y1", "x2", "y2", "width", "height", "source"]
+    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def _build_coco_zip_export(
+    rows: list[dict[str, Any]],
+    img_w: int,
+    img_h: int,
+    stem: str,
+) -> bytes:
+    classes = sorted({r["label"] for r in rows})
+    cat_map = {name: i + 1 for i, name in enumerate(classes)}
+    categories = [{"id": cid, "name": name, "supercategory": "object"} for name, cid in cat_map.items()]
+
+    frame_ids = sorted({r["frame_index"] for r in rows})
+    img_map = {fi: i + 1 for i, fi in enumerate(frame_ids)}
+    images = [
+        {"id": iid, "file_name": f"frame_{fi:06d}.jpg", "width": img_w, "height": img_h}
+        for fi, iid in img_map.items()
+    ]
+
+    annotations = []
+    for idx, r in enumerate(rows, start=1):
+        bw, bh = r["width"], r["height"]
+        annotations.append({
+            "id": idx,
+            "image_id": img_map[r["frame_index"]],
+            "category_id": cat_map[r["label"]],
+            "bbox": [r["x1"], r["y1"], bw, bh],
+            "area": round(bw * bh, 2),
+            "iscrowd": 0,
+            "score": r["score"],
+            "segmentation": r["segmentation"],
+        })
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    coco = {
+        "info": {
+            "description": f"VisionBrain v2 COCO export ({stem})",
+            "version": "1.0",
+            "year": datetime.now(timezone.utc).year,
+            "contributor": "VisionBrain",
+            "date_created": now_iso,
+        },
+        "licenses": [
+            {"id": 1, "name": "Apache-2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0"}
+        ],
+        "images": images,
+        "annotations": annotations,
+        "categories": categories,
+    }
+    class_names_doc = {
+        "classes": classes,
+        "id_to_name": {str(cid): name for name, cid in cat_map.items()},
+        "num_classes": len(classes),
+        "num_annotations": len(annotations),
+    }
+    readme = (
+        "VisionBrain v2 — Apache-2.0 RF-DETR Fine-Tuning Export (COCO 1.0)\n"
+        "==================================================================\n\n"
+        "Contents:\n"
+        "  - _annotations.coco.json : Standard COCO 1.0 annotations\n"
+        "  - class_names.json       : Ordered class list and category id map\n\n"
+        "Google Colab Quickstart (RF-DETR, Apache-2.0 licensed):\n"
+        "  1. Extract this archive into dataset/train/ (and place matching\n"
+        "     frame_XXXXXX.jpg images alongside _annotations.coco.json).\n"
+        "  2. Install RF-DETR:\n"
+        "       pip install -q rfdetr\n"
+        "  3. Fine-tune:\n"
+        "       from rfdetr import RFDETRBase\n"
+        "       model = RFDETRBase()\n"
+        "       model.train(dataset_dir='dataset', epochs=20, batch_size=4, lr=1e-4)\n"
+    )
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("_annotations.coco.json", json.dumps(coco, indent=2))
+        zf.writestr("class_names.json", json.dumps(class_names_doc, indent=2))
+        zf.writestr("README_COLAB.txt", readme)
+    return out.getvalue()
+
+
+@app.post("/api/v2/export/dataset")
+async def export_dataset_v2(request: Request) -> Response:
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "Invalid JSON body") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON body must be an object")
+
+    fmt = str(body.get("format", "coco_zip")).strip().lower()
+    if fmt not in ("coco_zip", "csv"):
+        raise HTTPException(400, "format must be 'coco_zip' or 'csv'")
+
+    try:
+        min_conf = float(body.get("min_conf", 0.0))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "min_conf must be a number") from exc
+    if not (0.0 <= min_conf <= 1.0):
+        raise HTTPException(400, "min_conf must be between 0.0 and 1.0")
+
+    raw_classes = body.get("classes")
+    class_filter: set[str] = set()
+    if raw_classes is not None:
+        if not isinstance(raw_classes, list) or not all(isinstance(c, str) for c in raw_classes):
+            raise HTTPException(400, "classes must be a list of strings")
+        class_filter = {c.strip().lower() for c in raw_classes if c.strip()}
+
+    job_id = body.get("job_id")
+    if job_id is not None:
+        if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+            raise HTTPException(400, "Invalid job_id")
+        det_path = _result_path(job_id, "json")
+        try:
+            raw = await asyncio.to_thread(det_path.read_text)
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(500, f"Invalid detection JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(500, "Detection JSON root must be an object")
+        stem = f"visionbrain_{job_id}"
+    elif "items" in body:
+        if not isinstance(body["items"], list):
+            raise HTTPException(400, "items must be a list")
+        payload = body
+        stem = "visionbrain_live"
+    else:
+        raise HTTPException(400, "Provide either 'job_id' or 'items'")
+
+    rows, img_w, img_h = await asyncio.to_thread(
+        _collect_export_rows, payload, min_conf, class_filter
+    )
+    if fmt == "csv":
+        data = await asyncio.to_thread(_build_csv_export, rows)
+        return Response(
+            content=data,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{stem}_detections.csv"'},
+        )
+    data = await asyncio.to_thread(_build_coco_zip_export, rows, img_w, img_h, stem)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{stem}_coco_rfdetr.zip"'},
+    )
 
 
 # ── File serving ───────────────────────────────────────────────────────────────
