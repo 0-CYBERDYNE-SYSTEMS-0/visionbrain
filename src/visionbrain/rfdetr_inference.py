@@ -116,12 +116,18 @@ def backend_status() -> dict[str, Any]:
     """
     mlx_ok = available()
     mlx_vlm_version: Optional[str] = None
-    try:
-        import mlx_vlm  # type: ignore
+    import importlib.metadata
+    import sys
 
-        mlx_vlm_version = str(getattr(mlx_vlm, "__version__", "") or "") or None
-    except Exception:
-        mlx_vlm_version = None
+    if "mlx_vlm" in sys.modules:
+        mod = sys.modules["mlx_vlm"]
+        if mod is not None:
+            mlx_vlm_version = str(getattr(mod, "__version__", "") or "") or None
+    else:
+        try:
+            mlx_vlm_version = importlib.metadata.version("mlx-vlm")
+        except Exception:
+            mlx_vlm_version = None
     return {
         "mlx_vlm_inference": mlx_ok,
         "standalone_compat": True,

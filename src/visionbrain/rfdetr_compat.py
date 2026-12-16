@@ -27,10 +27,12 @@ This module provides:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import re
 import struct
+import sys
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple, Union
@@ -241,6 +243,7 @@ class RFDETRModelConfig:
     segmentation: bool = False
     seg_num_blocks: int = 4
     segmentation_config: Optional[RFDETRSegmentationConfig] = None
+    window_block_indexes: Optional[list[int]] = None
     architecture: Optional[str] = None
     license: Optional[str] = None
 
@@ -248,7 +251,6 @@ class RFDETRModelConfig:
     backbone_hidden_size: int = field(init=False, default=384)
     backbone_num_heads: int = field(init=False, default=6)
     backbone_intermediate_size: int = field(init=False, default=1536)
-    window_block_indexes: list[int] = field(init=False, default_factory=list)
     projector_in_channels: int = field(init=False, default=1536)
     transformer_num_classes: int = field(init=False, default=91)
 
@@ -265,8 +267,11 @@ class RFDETRModelConfig:
         num_layers = 12
         raw_indexes = [int(i) for i in self.out_feature_indexes]
         is_hf_indexed = any(idx >= num_layers for idx in raw_indexes)
-        global_layers = {idx for idx in raw_indexes if 0 <= idx < num_layers}
-        self.window_block_indexes = [i for i in range(num_layers) if i not in global_layers]
+        if self.window_block_indexes is None:
+            global_layers = {idx for idx in raw_indexes if 0 <= idx < num_layers}
+            self.window_block_indexes = [i for i in range(num_layers) if i not in global_layers]
+        else:
+            self.window_block_indexes = [int(i) for i in self.window_block_indexes]
         if is_hf_indexed:
             self.out_feature_indexes = [idx - 1 for idx in raw_indexes]
         else:
@@ -299,6 +304,10 @@ class RFDETRModelConfig:
             filtered["projector_scale"] = list(filtered["projector_scale"])
         if "out_feature_indexes" in filtered and isinstance(filtered["out_feature_indexes"], tuple):
             filtered["out_feature_indexes"] = list(filtered["out_feature_indexes"])
+        if "window_block_indexes" in filtered and isinstance(
+            filtered["window_block_indexes"], tuple
+        ):
+            filtered["window_block_indexes"] = list(filtered["window_block_indexes"])
         return cls(**filtered)
 
     @classmethod
@@ -362,6 +371,7 @@ class RFDETRModelConfig:
             "num_windows": self.num_windows,
             "projector_scale": list(self.projector_scale),
             "out_feature_indexes": list(self.out_feature_indexes),
+            "window_block_indexes": list(self.window_block_indexes or []),
             "positional_encoding_size": self.positional_encoding_size,
             "segmentation": self.segmentation,
             "seg_num_blocks": self.seg_num_blocks,
@@ -400,19 +410,85 @@ def _is_already_mlx_ohwi(shape: Tuple[int, ...]) -> bool:
     return d1 == d2 and d2 != d3
 
 
-def sanitize_rfdetr_weights(weights: Mapping[str, Any]) -> dict[str, Any]:
+def _is_pytorch_unremapped_key(key: str) -> bool:
+    return (
+        key.startswith("model.")
+        or "backbone.0." in key
+        or ".attention.attention." in key
+        or ".attention.output.dense." in key
+        or ".layer_scale1.lambda1" in key
+        or ".layer_scale2.lambda1" in key
+        or "mask_token" in key
+        or "self_attn.in_proj_weight" in key
+        or "self_attn.in_proj_bias" in key
+    )
+
+
+def _infer_checkpoint_conv_layout(weights: Mapping[str, Any]) -> tuple[str, bool]:
+    """Infer checkpoint-wide Conv2d layout across all tensors to handle ambiguous
+    ``(O, k, k, k)`` shapes (e.g. ``(256, 3, 3, 3)``) without double-transposing."""
+    saw_oihw = False
+    saw_ohwi = False
+    has_pytorch_keys = False
+
+    for raw_k, v in weights.items():
+        k = str(raw_k)
+        if _is_pytorch_unremapped_key(k):
+            has_pytorch_keys = True
+        if getattr(v, "ndim", 0) != 4 or not _is_conv2d_key(k):
+            continue
+        shape = tuple(int(dim) for dim in v.shape)
+        _, d1, d2, d3 = shape
+        if d1 == d2 == d3:
+            continue
+        if _is_already_mlx_ohwi(shape):
+            saw_ohwi = True
+        elif d2 == d3 and d1 != d2:
+            saw_oihw = True
+
+    if saw_ohwi and not saw_oihw:
+        return "mlx_ohwi", has_pytorch_keys
+    if saw_oihw and not saw_ohwi:
+        return "pytorch_oihw", has_pytorch_keys
+    if saw_oihw and saw_ohwi:
+        return "mixed", has_pytorch_keys
+    # No unambiguous 4D conv tensors: use key convention to decide once-only transpose.
+    return ("pytorch_oihw" if has_pytorch_keys else "mlx_ohwi"), has_pytorch_keys
+
+
+def sanitize_rfdetr_weights(
+    weights: Mapping[str, Any],
+    *,
+    source_layout: str = "auto",
+) -> dict[str, Any]:
     """Convert HuggingFace/PyTorch RF-DETR weights to MLX format (idempotent).
 
     Matches ``mlx_vlm.models.rfdetr.rfdetr.Model.sanitize()`` across all 8
     transformation rules (prefix stripping, DINOv2/projector/attention/LayerScale
     remapping, ``mask_token`` removal, fused QKV splitting, and single
-    ``(O, I, H, W) -> (O, H, W, I)`` Conv2d transposition), while detecting
-    already-transposed MLX ``(O, H, W, I)`` tensors so repeated calls never
-    double-transpose.
+    ``(O, I, H, W) -> (O, H, W, I)`` Conv2d transposition).
+
+    ``source_layout`` controls Conv2d transposition:
+      * ``"auto"`` (default): infers checkpoint-wide layout from all 4D Conv2d
+        tensors and key prefixes so already-MLX checkpoints (including ambiguous
+        ``(O, k, k, k)`` shapes like ``(256, 3, 3, 3)``) are never double-transposed.
+      * ``"pytorch_oihw"``: always transpose every 4D Conv2d tensor once.
+      * ``"mlx_ohwi"``: never transpose 4D Conv2d tensors (key remapping only).
 
     Works on both ``numpy.ndarray`` and ``mlx.core.array`` mappings without
     importing ``mlx``.
     """
+    if source_layout not in ("auto", "pytorch_oihw", "mlx_ohwi"):
+        raise ValueError(
+            f"unsupported source_layout {source_layout!r}; "
+            "expected 'auto', 'pytorch_oihw', or 'mlx_ohwi'"
+        )
+
+    if source_layout == "auto":
+        resolved_layout, has_pytorch_keys = _infer_checkpoint_conv_layout(weights)
+    else:
+        resolved_layout, has_pytorch_keys = source_layout, (source_layout == "pytorch_oihw")
+
     sanitized: dict[str, Any] = {}
 
     for k, v in weights.items():
@@ -470,10 +546,17 @@ def sanitize_rfdetr_weights(weights: Mapping[str, Any]) -> dict[str, Any]:
             continue
 
         # 8. Conv2d weight transposition: PyTorch (O, I, kH, kW) -> MLX (O, kH, kW, I)
-        # Guard against double-transposing tensors already in MLX (O, kH, kW, I) layout.
         if getattr(v, "ndim", 0) == 4 and _is_conv2d_key(new_k):
-            if not _is_already_mlx_ohwi(tuple(int(dim) for dim in v.shape)):
+            if resolved_layout == "pytorch_oihw":
                 v = v.transpose(0, 2, 3, 1)
+            elif resolved_layout == "mixed":
+                shape = tuple(int(dim) for dim in v.shape)
+                _, d1, d2, d3 = shape
+                if d1 == d2 == d3:
+                    if has_pytorch_keys:
+                        v = v.transpose(0, 2, 3, 1)
+                elif not _is_already_mlx_ohwi(shape):
+                    v = v.transpose(0, 2, 3, 1)
 
         sanitized[new_k] = v
 
@@ -492,6 +575,19 @@ class RFDETRImagePreprocessor:
     ) -> None:
         if int(resolution) <= 0:
             raise ValueError(f"resolution must be positive, got {resolution}")
+        if len(image_mean) != 3 or not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+            for x in image_mean
+        ):
+            raise ValueError(f"image_mean must be 3 finite numbers, got {image_mean!r}")
+        if len(image_std) != 3 or not all(
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(float(x))
+            and float(x) > 0.0
+            for x in image_std
+        ):
+            raise ValueError(f"image_std must be 3 finite positive numbers, got {image_std!r}")
         self.resolution = int(resolution)
         self.image_mean = np.array(image_mean, dtype=np.float32)
         self.image_std = np.array(image_std, dtype=np.float32)
@@ -606,7 +702,10 @@ def read_safetensors_header(
         raise ValueError(f"{path.name} is truncated ({file_size} bytes < 8-byte header)")
 
     with path.open("rb") as fh:
-        header_len = struct.unpack("<Q", fh.read(8))[0]
+        len_bytes = fh.read(8)
+        if len(len_bytes) != 8:
+            raise ValueError(f"{path.name} truncated length prefix ({len(len_bytes)} B < 8 B)")
+        header_len = struct.unpack("<Q", len_bytes)[0]
         if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
             raise ValueError(f"{path.name} has invalid safetensors header size: {header_len}")
         if 8 + header_len > file_size:
@@ -614,6 +713,10 @@ def read_safetensors_header(
                 f"{path.name} header ({header_len} B) exceeds file size ({file_size} B)"
             )
         raw_header = fh.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError(
+                f"{path.name} truncated header ({len(raw_header)} B < {header_len} B)"
+            )
 
     header = json.loads(raw_header.decode("utf-8"))
     if not isinstance(header, dict):
@@ -628,13 +731,15 @@ def read_safetensors_header(
 
     payload_bytes = file_size - 8 - header_len
     tensors: dict[str, dict[str, Any]] = {}
+    intervals: list[tuple[int, int, str]] = []
     for name, info in header.items():
         if name == "__metadata__":
             continue
         if not isinstance(info, dict):
             raise ValueError(f"{path.name} tensor entry {name!r} is malformed")
-        if not isinstance(info.get("dtype"), str) or not info["dtype"]:
-            raise ValueError(f"{path.name} tensor {name!r} has invalid dtype")
+        dtype = info.get("dtype")
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"{path.name} tensor {name!r} has unsupported dtype {dtype!r}")
         offsets = info.get("data_offsets")
         shape = info.get("shape")
         if (
@@ -653,27 +758,58 @@ def read_safetensors_header(
             isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
         ):
             raise ValueError(f"{path.name} tensor {name!r} has invalid shape {shape!r}")
-        itemsize = _SAFETENSORS_DTYPE_BYTES.get(info["dtype"])
-        if itemsize is not None and (end - start) != math.prod(shape) * itemsize:
+        itemsize = _SAFETENSORS_DTYPE_BYTES[dtype]
+        if (end - start) != math.prod(shape) * itemsize:
             raise ValueError(
                 f"{path.name} tensor {name!r} byte length {end - start} != shape {shape} * {itemsize}"
             )
+        intervals.append((start, end, name))
         tensors[name] = info
 
     if not tensors:
         raise ValueError(f"{path.name} contains zero tensors")
 
+    intervals.sort(key=lambda item: (item[0], item[1]))
+    prev_end = 0
+    prev_name = ""
+    for start, end, name in intervals:
+        if prev_end > start:
+            raise ValueError(
+                f"{path.name} overlapping tensor offsets between {prev_name!r} "
+                f"(end={prev_end}) and {name!r} (start={start})"
+            )
+        prev_end = end
+        prev_name = name
+
     return tensors, metadata
 
 
 def mlx_vlm_rfdetr_available() -> bool:
-    """True when the installed ``mlx_vlm`` exposes ``mlx_vlm.models.rfdetr.generate``."""
-    try:
-        import mlx_vlm.models.rfdetr.generate  # noqa: F401
+    """True when the installed ``mlx_vlm`` ships ``models/rfdetr/generate.py``.
 
+    Uses ``sys.modules`` + ``importlib.util.find_spec("mlx_vlm")`` so checking
+    availability NEVER imports ``mlx`` or ``mlx_vlm`` at runtime.
+    """
+    for mod_name in (
+        "mlx_vlm",
+        "mlx_vlm.models",
+        "mlx_vlm.models.rfdetr",
+        "mlx_vlm.models.rfdetr.generate",
+    ):
+        if mod_name in sys.modules and sys.modules[mod_name] is None:
+            return False
+    if "mlx_vlm.models.rfdetr.generate" in sys.modules:
         return True
-    except Exception:
+    try:
+        spec = importlib.util.find_spec("mlx_vlm")
+    except (ImportError, ValueError):
         return False
+    if spec is None or not spec.submodule_search_locations:
+        return False
+    return any(
+        (Path(loc) / "models" / "rfdetr" / "generate.py").is_file()
+        for loc in spec.submodule_search_locations
+    )
 
 
 def _detect_weight_layout(tensors: Mapping[str, dict[str, Any]]) -> str:
@@ -860,10 +996,33 @@ def inspect_checkpoint_dir(model_dir: Union[str, Path]) -> CheckpointInspection:
                 )
                 mean = img_cfg.get("image_mean", raw_preproc.get("image_mean"))
                 std = img_cfg.get("image_std", raw_preproc.get("image_std"))
-                if mean is not None and (not isinstance(mean, list) or len(mean) != 3):
-                    errors.append("preprocessor_config.json image_mean must be a 3-element list")
-                if std is not None and (not isinstance(std, list) or len(std) != 3):
-                    errors.append("preprocessor_config.json image_std must be a 3-element list")
+                if mean is not None and (
+                    not isinstance(mean, list)
+                    or len(mean) != 3
+                    or not all(
+                        isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(float(x))
+                        for x in mean
+                    )
+                ):
+                    errors.append(
+                        "preprocessor_config.json image_mean must be a 3-element list of finite numbers"
+                    )
+                if std is not None and (
+                    not isinstance(std, list)
+                    or len(std) != 3
+                    or not all(
+                        isinstance(x, (int, float))
+                        and not isinstance(x, bool)
+                        and math.isfinite(float(x))
+                        and float(x) > 0.0
+                        for x in std
+                    )
+                ):
+                    errors.append(
+                        "preprocessor_config.json image_std must be a 3-element list of finite numbers > 0"
+                    )
         except Exception as exc:
             errors.append(f"invalid preprocessor_config.json: {exc}")
 

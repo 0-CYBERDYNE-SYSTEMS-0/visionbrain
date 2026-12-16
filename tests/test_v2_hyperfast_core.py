@@ -885,16 +885,45 @@ class TestRFDETRCompat:
     checkpoint inspection work identically across mlx-vlm==0.4.4, mlx-vlm==0.6.3,
     and minimal CI environments with zero mlx_vlm or AGPL dependencies."""
 
-    def test_rfdetr_compat_has_zero_mlx_or_agpl_imports(self):
+    def test_rfdetr_compat_has_zero_mlx_or_agpl_imports(self, tmp_path):
         """WHY: Production M2 pins mlx-vlm==0.6.3 for SAM 3.1/Gemma 4 while
-        rfdetr_compat must remain importable in minimal CI without mlx_vlm or AGPL."""
+        rfdetr_compat must remain importable AND executable in minimal CI
+        without pulling mlx, mlx_vlm, or ultralytics into sys.modules."""
+        import ast
+        import subprocess
+
         src = Path(__file__).resolve().parents[1] / "src" / "visionbrain" / "rfdetr_compat.py"
         text = src.read_text(encoding="utf-8")
-        assert "import mlx\n" not in text
-        assert "from mlx " not in text
-        assert "import mlx.core" not in text
-        assert "import ultralytics" not in text
-        assert "from ultralytics" not in text
+        tree = ast.parse(text)
+        imported_roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_roots.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.split(".")[0])
+        assert imported_roots.isdisjoint({"mlx", "mlx_vlm", "ultralytics"})
+        assert "import mlx_vlm" not in text
+        assert "from mlx_vlm" not in text
+
+        # Runtime subprocess proof: importing and running inspect_checkpoint_dir()
+        # + mlx_vlm_rfdetr_available() MUST NOT load mlx or mlx_vlm into sys.modules!
+        src_root = str(Path(__file__).resolve().parents[1] / "src")
+        probe = (
+            "import sys, visionbrain.rfdetr_compat as rc; "
+            "rc.mlx_vlm_rfdetr_available(); "
+            f"rc.inspect_checkpoint_dir({str(tmp_path)!r}); "
+            "leaked = [m for m in sys.modules if m == 'mlx' or m.startswith('mlx.') or m == 'mlx_vlm' or m.startswith('mlx_vlm.')]; "
+            "assert not leaked, f'leaked modules: {leaked}'"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            env={"PYTHONPATH": src_root},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"subprocess failed: {res.stderr}"
 
     @pytest.mark.parametrize(
         "variant,expected_res,expected_enc,expected_dec,expected_seg,expected_blocks",
@@ -935,7 +964,8 @@ class TestRFDETRCompat:
         else:
             assert cfg.segmentation_config is None
 
-        # Round-trip through config.json on disk via from_dir()
+        # Round-trip through config.json on disk via from_dir() preserves both
+        # out_feature_indexes and window_block_indexes identically across all 5 variants
         d = tmp_path / variant
         d.mkdir()
         (d / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
@@ -944,6 +974,11 @@ class TestRFDETRCompat:
         assert reloaded.segmentation is expected_seg
         assert reloaded.num_classes == 7
         assert reloaded.infer_variant() == variant
+        assert reloaded.out_feature_indexes == cfg.out_feature_indexes
+        assert reloaded.window_block_indexes == cfg.window_block_indexes
+        roundtrip_dict = RFDETRModelConfig.from_dict(cfg.to_dict())
+        assert roundtrip_dict.out_feature_indexes == cfg.out_feature_indexes
+        assert roundtrip_dict.window_block_indexes == cfg.window_block_indexes
 
         # Hard zero-AGPL / zero-PML license enforcement
         with pytest.raises(ValueError, match="AGPL"):
@@ -997,6 +1032,9 @@ class TestRFDETRCompat:
             "model.segmentation_head.spatial_features_proj.weight": rng.standard_normal(
                 (256, 256, 1, 1)
             ).astype(np.float32),
+            "model.backbone.0.projector.stages.0.0.ambiguous_conv.weight": rng.standard_normal(
+                (256, 3, 3, 3)
+            ).astype(np.float32),
             "model.class_embed.weight": rng.standard_normal((91, 256)).astype(np.float32),
         }
 
@@ -1009,16 +1047,27 @@ class TestRFDETRCompat:
         assert sanitized["projector.stages.0.0.m.0.cv1.conv.weight"].shape == (128, 3, 3, 128)
         assert sanitized["segmentation_head.blocks.0.dwconv.weight"].shape == (256, 3, 3, 1)
         assert sanitized["segmentation_head.spatial_features_proj.weight"].shape == (256, 1, 1, 256)
+        assert sanitized["projector.stages.0.0.ambiguous_conv.weight"].shape == (256, 3, 3, 3)
         assert sanitized["transformer.decoder.layers.0.self_attn.q_proj.weight"].shape == (256, 256)
         assert sanitized["transformer.decoder.layers.0.self_attn.k_proj.bias"].shape == (256,)
         assert sanitized["backbone.encoder.layers.0.layer_scale1"].shape == (384,)
 
-        # Idempotent double-transpose guard: calling sanitize a second time is a no-op!
+        # Idempotent double-transpose guard (including ambiguous (256, 3, 3, 3) tensor!):
+        # calling sanitize a second time MUST have max_diff == 0 across every key.
         sanitized_twice = sanitize_rfdetr_weights(sanitized)
         assert set(sanitized_twice.keys()) == set(sanitized.keys())
         for k in sanitized:
             assert sanitized_twice[k].shape == sanitized[k].shape
-            assert np.array_equal(sanitized_twice[k], sanitized[k])
+            assert float(np.max(np.abs(sanitized_twice[k] - sanitized[k]))) == 0.0
+
+        # Explicit source_layout override also respected cleanly
+        explicit_mlx = sanitize_rfdetr_weights(sanitized, source_layout="mlx_ohwi")
+        assert np.array_equal(
+            explicit_mlx["projector.stages.0.0.ambiguous_conv.weight"],
+            sanitized["projector.stages.0.0.ambiguous_conv.weight"],
+        )
+        with pytest.raises(ValueError, match="source_layout"):
+            sanitize_rfdetr_weights(sanitized, source_layout="bogus")
 
         # Exact parity with mlx_vlm.models.rfdetr.rfdetr.Model.sanitize() when installed
         try:
@@ -1180,9 +1229,52 @@ class TestRFDETRCompat:
         assert bad_lic.apache2_ready is False
         assert any("PML" in e for e in bad_lic.errors)
 
+        # Zero / negative / non-finite image_std rejected (prevents div-by-zero in preprocess)
+        (ckpt / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+        (ckpt / "preprocessor_config.json").write_text(
+            json.dumps({"config": {"image_mean": [0.485, 0.456, 0.406], "image_std": [0.229, 0.0, 0.225]}}),
+            encoding="utf-8",
+        )
+        bad_std = inspect_checkpoint_dir(ckpt)
+        assert bad_std.valid is False
+        assert any("image_std" in e for e in bad_std.errors)
+
         # Truncated safetensors -> caught without raising unhandled exceptions
         (ckpt / "model.safetensors").write_bytes(b"short")
         corrupt = inspect_checkpoint_dir(ckpt)
         assert corrupt.valid is False
         assert any("model.safetensors" in e for e in corrupt.errors)
+
+    def test_read_safetensors_header_rejects_bogus_dtype_overlap_and_truncated_header(self, tmp_path):
+        """WHY: Strict safetensors spec validation prevents silently accepting
+        corrupt/forged checkpoints with unknown dtypes, overlapping tensor byte
+        spans, or truncated headers."""
+        import struct
+
+        from visionbrain.rfdetr_compat import read_safetensors_header
+
+        # 1. Unknown dtype
+        bogus = tmp_path / "bogus_dtype.safetensors"
+        hdr = json.dumps({"w": {"dtype": "FLOAT99", "shape": [2, 2], "data_offsets": [0, 16]}}).encode()
+        bogus.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 16)
+        with pytest.raises(ValueError, match="unsupported dtype"):
+            read_safetensors_header(bogus)
+
+        # 2. Overlapping tensor byte intervals ([0, 16] and [8, 24])
+        overlap = tmp_path / "overlap.safetensors"
+        hdr = json.dumps(
+            {
+                "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+                "b": {"dtype": "F32", "shape": [4], "data_offsets": [8, 24]},
+            }
+        ).encode()
+        overlap.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 24)
+        with pytest.raises(ValueError, match="overlapping"):
+            read_safetensors_header(overlap)
+
+        # 3. Truncated header (header_len claims 200 bytes, file only has 20 header bytes)
+        trunc = tmp_path / "trunc_hdr.safetensors"
+        trunc.write_bytes(struct.pack("<Q", 200) + b'{"a": {"dtype": "F32')
+        with pytest.raises(ValueError, match="exceeds file size|truncated"):
+            read_safetensors_header(trunc)
 
