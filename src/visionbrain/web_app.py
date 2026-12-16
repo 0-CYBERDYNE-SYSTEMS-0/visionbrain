@@ -1492,7 +1492,7 @@ def _redact_diag_value(obj: Any, *, _depth: int = 0) -> Any:
 def _build_v2_diagnostics() -> dict[str, Any]:
     """Assemble a strictly redacted JSON-safe support diagnostics payload."""
     from . import __version__ as vb_version
-    from .gemma_inference import available_backend, custom_backend_configured, load_vlm_settings
+    from . import gemma_inference as gi
     from .rfdetr_compat import APACHE_2_VARIANTS, mlx_vlm_rfdetr_available
 
     now = time.time()
@@ -1513,9 +1513,16 @@ def _build_v2_diagnostics() -> dict[str, Any]:
         disk_free_mb = 0.0
 
     try:
-        vlm_settings = load_vlm_settings()
-        vlm_custom = custom_backend_configured()
-        vlm_active = available_backend() or "none"
+        vlm_settings = gi.load_vlm_settings()
+        vlm_custom = gi.custom_backend_configured()
+        # Never call gi.available_backend() here: its local fallback calls
+        # loader.gemma4_record() -> _check_mlx(), which imports mlx/mlx_vlm and
+        # probes network endpoints. Read only cached/config state instead.
+        if vlm_custom:
+            vlm_active = "custom"
+        else:
+            cached = getattr(gi, "_backend_cache", None)
+            vlm_active = (cached[1] if cached and cached[1] else None) or "none"
     except Exception:
         vlm_settings = {"base_url": "", "model": "", "api_key": ""}
         vlm_custom = False

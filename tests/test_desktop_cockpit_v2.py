@@ -1033,9 +1033,31 @@ class TestPrivacyBlurAndDiagnosticsV2:
             ):
                 assert forbidden not in all_text, f"secret or upload leaked in diagnostics: {forbidden!r}"
 
-            # Diagnostics never imports mlx / mlx_vlm
-            assert "mlx" not in sys.modules
-            assert "mlx_vlm" not in sys.modules
+            # Diagnostics never imports mlx / mlx_vlm (verified in a clean subprocess
+            # so sibling MLX-capable test modules collected earlier cannot pollute sys.modules)
+            import os
+            import subprocess
+
+            src_root = str(Path(__file__).resolve().parents[1] / "src")
+            probe = (
+                "import sys; "
+                "from fastapi.testclient import TestClient; "
+                "from visionbrain import web_app; "
+                "r = TestClient(web_app.app).get('/api/v2/diagnostics'); "
+                "assert r.status_code == 200, r.status_code; "
+                "leaked = [m for m in sys.modules if m == 'mlx' or m.startswith('mlx.') or m == 'mlx_vlm' or m.startswith('mlx_vlm.')]; "
+                "assert not leaked, f'leaked modules: {leaked}'"
+            )
+            env = {k: v for k, v in os.environ.items() if k != "VB_TOKEN"}
+            env["PYTHONPATH"] = src_root
+            res = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"diagnostics mlx leak check failed: {res.stderr}"
         finally:
             web_app._jobs.pop(jid, None)
 
