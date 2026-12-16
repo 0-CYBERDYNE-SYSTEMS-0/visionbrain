@@ -27,7 +27,7 @@ jobs:
         with:
           node-version: "20"
       - name: Install package
-        run: pip install -e ".[dev]" || (pip install -e . && pip install pytest httpx)
+        run: pip install -e ".[dev]" || (pip install -e . && pip install pytest pytest-asyncio httpx)
       - name: Zero-AGPL license, zero-CDN & JS syntax gate
         run: python scripts/check_licenses.py --require-node
       - name: Run pytest suite
