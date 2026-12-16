@@ -873,3 +873,316 @@ class TestGemmaZonesVlmLiveCli:
         assert captured["write_video"] is False
         assert captured["still_dir"] == str(custom_stills)
         assert out.count("=== VisionBrain Pipeline ===") == 1
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# 6. Standalone Zero-Conflict Apache-2.0 RF-DETR Compat (rfdetr_compat.py)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestRFDETRCompat:
+    """Verify standalone RF-DETR config, weight sanitize, preprocessing, and
+    checkpoint inspection work identically across mlx-vlm==0.4.4, mlx-vlm==0.6.3,
+    and minimal CI environments with zero mlx_vlm or AGPL dependencies."""
+
+    def test_rfdetr_compat_has_zero_mlx_or_agpl_imports(self):
+        """WHY: Production M2 pins mlx-vlm==0.6.3 for SAM 3.1/Gemma 4 while
+        rfdetr_compat must remain importable in minimal CI without mlx_vlm or AGPL."""
+        src = Path(__file__).resolve().parents[1] / "src" / "visionbrain" / "rfdetr_compat.py"
+        text = src.read_text(encoding="utf-8")
+        assert "import mlx\n" not in text
+        assert "from mlx " not in text
+        assert "import mlx.core" not in text
+        assert "import ultralytics" not in text
+        assert "from ultralytics" not in text
+
+    @pytest.mark.parametrize(
+        "variant,expected_res,expected_enc,expected_dec,expected_seg,expected_blocks",
+        [
+            ("rfdetr-small", 512, "dinov2_windowed_small", 3, False, 4),
+            ("rfdetr-base", 560, "dinov2_windowed_small", 3, False, 4),
+            ("rfdetr-large", 704, "dinov2_windowed_base", 6, False, 4),
+            ("rfdetr-seg-small", 384, "dinov2_windowed_small", 4, True, 4),
+            ("rfdetr-seg-large", 504, "dinov2_windowed_small", 5, True, 5),
+        ],
+    )
+    def test_model_config_all_five_apache2_variants_and_dir_roundtrip(
+        self,
+        tmp_path,
+        variant,
+        expected_res,
+        expected_enc,
+        expected_dec,
+        expected_seg,
+        expected_blocks,
+    ):
+        """WHY: All 5 Apache-2.0 RF-DETR checkpoints must parse identically from
+        config.json (including HF 1-indexed out_feature_indexes on seg models)
+        without requiring mlx_vlm.models.rfdetr.config."""
+        from visionbrain.rfdetr_compat import RFDETRModelConfig, validate_apache2_variant
+
+        cfg = RFDETRModelConfig.for_variant(variant, num_classes=7)
+        assert cfg.resolution == expected_res
+        assert cfg.encoder == expected_enc
+        assert cfg.dec_layers == expected_dec
+        assert cfg.segmentation is expected_seg
+        assert cfg.out_feature_indexes == [2, 5, 8, 11]
+        assert cfg.transformer_num_classes == 8  # +1 background slot
+        assert cfg.infer_variant() == variant
+        if expected_seg:
+            assert cfg.segmentation_config is not None
+            assert cfg.segmentation_config.num_blocks == expected_blocks
+        else:
+            assert cfg.segmentation_config is None
+
+        # Round-trip through config.json on disk via from_dir()
+        d = tmp_path / variant
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+        reloaded = RFDETRModelConfig.from_dir(d)
+        assert reloaded.resolution == expected_res
+        assert reloaded.segmentation is expected_seg
+        assert reloaded.num_classes == 7
+        assert reloaded.infer_variant() == variant
+
+        # Hard zero-AGPL / zero-PML license enforcement
+        with pytest.raises(ValueError, match="AGPL"):
+            validate_apache2_variant("yolov8n")
+        with pytest.raises(ValueError, match="PML"):
+            validate_apache2_variant("rfdetr-seg-2xl")
+        with pytest.raises(ValueError, match="PML"):
+            validate_apache2_variant("rfdetr-plus")
+
+    def test_sanitize_rfdetr_weights_exact_parity_with_mlx_vlm_and_idempotent(self):
+        """WHY: Weight sanitization must match mlx_vlm Model.sanitize() bit-for-bit
+        across all 8 rules AND never double-transpose Conv2d tensors when called twice."""
+        from visionbrain.rfdetr_compat import sanitize_rfdetr_weights
+
+        rng = np.random.default_rng(123)
+        raw_pytorch: dict[str, np.ndarray] = {
+            "model.backbone.0.encoder.encoder.embeddings.patch_embeddings.projection.weight": rng.standard_normal(
+                (384, 3, 14, 14)
+            ).astype(np.float32),
+            "model.backbone.0.encoder.encoder.embeddings.mask_token": np.zeros((1, 1, 384), dtype=np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.attention.attention.query.weight": rng.standard_normal(
+                (384, 384)
+            ).astype(np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.attention.attention.key.weight": rng.standard_normal(
+                (384, 384)
+            ).astype(np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.attention.attention.value.weight": rng.standard_normal(
+                (384, 384)
+            ).astype(np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.attention.output.dense.weight": rng.standard_normal(
+                (384, 384)
+            ).astype(np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.layer_scale1.lambda1": np.ones((384,), dtype=np.float32),
+            "model.backbone.0.encoder.encoder.encoder.layer.0.layer_scale2.lambda1": np.ones((384,), dtype=np.float32),
+            "model.backbone.0.encoder.encoder.layernorm.weight": np.ones((384,), dtype=np.float32),
+            "model.backbone.0.projector.stages.0.0.cv1.conv.weight": rng.standard_normal(
+                (256, 1536, 1, 1)
+            ).astype(np.float32),
+            "model.backbone.0.projector.stages.0.0.m.0.cv1.conv.weight": rng.standard_normal(
+                (128, 128, 3, 3)
+            ).astype(np.float32),
+            "model.transformer.decoder.layers.0.self_attn.in_proj_weight": rng.standard_normal(
+                (768, 256)
+            ).astype(np.float32),
+            "model.transformer.decoder.layers.0.self_attn.in_proj_bias": rng.standard_normal(
+                (768,)
+            ).astype(np.float32),
+            "model.segmentation_head.blocks.0.dwconv.weight": rng.standard_normal(
+                (256, 1, 3, 3)
+            ).astype(np.float32),
+            "model.segmentation_head.spatial_features_proj.weight": rng.standard_normal(
+                (256, 256, 1, 1)
+            ).astype(np.float32),
+            "model.class_embed.weight": rng.standard_normal((91, 256)).astype(np.float32),
+        }
+
+        sanitized = sanitize_rfdetr_weights(raw_pytorch)
+
+        # mask_token stripped; fused QKV split into q/k/v; all Conv2d single-transposed OIHW -> OHWI
+        assert all("mask_token" not in k for k in sanitized)
+        assert sanitized["backbone.embeddings.patch_embeddings.projection.weight"].shape == (384, 14, 14, 3)
+        assert sanitized["projector.stages.0.0.cv1.conv.weight"].shape == (256, 1, 1, 1536)
+        assert sanitized["projector.stages.0.0.m.0.cv1.conv.weight"].shape == (128, 3, 3, 128)
+        assert sanitized["segmentation_head.blocks.0.dwconv.weight"].shape == (256, 3, 3, 1)
+        assert sanitized["segmentation_head.spatial_features_proj.weight"].shape == (256, 1, 1, 256)
+        assert sanitized["transformer.decoder.layers.0.self_attn.q_proj.weight"].shape == (256, 256)
+        assert sanitized["transformer.decoder.layers.0.self_attn.k_proj.bias"].shape == (256,)
+        assert sanitized["backbone.encoder.layers.0.layer_scale1"].shape == (384,)
+
+        # Idempotent double-transpose guard: calling sanitize a second time is a no-op!
+        sanitized_twice = sanitize_rfdetr_weights(sanitized)
+        assert set(sanitized_twice.keys()) == set(sanitized.keys())
+        for k in sanitized:
+            assert sanitized_twice[k].shape == sanitized[k].shape
+            assert np.array_equal(sanitized_twice[k], sanitized[k])
+
+        # Exact parity with mlx_vlm.models.rfdetr.rfdetr.Model.sanitize() when installed
+        try:
+            import mlx.core as mx
+            from mlx_vlm.models.rfdetr.rfdetr import Model as MlxRFDETRModel
+        except Exception:
+            MlxRFDETRModel = None
+            mx = None
+
+        if MlxRFDETRModel is not None and mx is not None:
+            ref = MlxRFDETRModel.sanitize({k: mx.array(v) for k, v in raw_pytorch.items()})
+            assert set(sanitized.keys()) == set(ref.keys())
+            for k in ref:
+                ref_np = np.array(ref[k])
+                assert sanitized[k].shape == ref_np.shape
+                assert np.allclose(sanitized[k], ref_np, atol=1e-6)
+
+    def test_preprocess_rfdetr_image_and_preprocessor_parity(self, tmp_path):
+        """WHY: ImageNet NHWC/NCHW preprocessing must match mlx_vlm's RFDETRProcessor
+        bit-for-bit so standalone preprocessing and ONNX export stay calibrated."""
+        from visionbrain.rfdetr_compat import (
+            RFDETRImagePreprocessor,
+            preprocess_rfdetr_image,
+        )
+
+        rng = np.random.default_rng(9)
+        rgb = rng.integers(0, 256, size=(120, 180, 3), dtype=np.uint8)
+        pil_img = Image.fromarray(rgb)
+        bgr = rgb[..., ::-1].copy()
+
+        nhwc = preprocess_rfdetr_image(pil_img, resolution=512)
+        nchw = preprocess_rfdetr_image(pil_img, resolution=512, layout="NCHW")
+        assert nhwc.shape == (1, 512, 512, 3) and nhwc.dtype == np.float32
+        assert nchw.shape == (1, 3, 512, 512) and nchw.dtype == np.float32
+        assert np.array_equal(nchw, nhwc.transpose(0, 3, 1, 2))
+
+        (tmp_path / "config.json").write_text(json.dumps({"resolution": 384}), encoding="utf-8")
+        (tmp_path / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "config": {
+                        "image_mean": [0.485, 0.456, 0.406],
+                        "image_std": [0.229, 0.224, 0.225],
+                    },
+                    "post_process_config": {"num_select": 100},
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc = RFDETRImagePreprocessor.from_dir(tmp_path)
+        assert proc.resolution == 384 and proc.num_select == 100
+        out_rgb = proc.preprocess_image(pil_img)
+        out_bgr = proc.preprocess_bgr(bgr)
+        assert out_rgb["original_size"] == (120, 180)
+        assert np.array_equal(out_rgb["pixel_values"], out_bgr["pixel_values"])
+
+        # Bit-exact parity with mlx_vlm's RFDETRProcessor when installed
+        try:
+            from mlx_vlm.models.rfdetr.processing_rfdetr import RFDETRProcessor
+        except Exception:
+            RFDETRProcessor = None
+
+        if RFDETRProcessor is not None:
+            ref_proc = RFDETRProcessor.from_pretrained(tmp_path)
+            ref_out = ref_proc.preprocess_image(pil_img)
+            assert ref_out["original_size"] == out_rgb["original_size"]
+            assert np.array_equal(ref_out["pixel_values"], out_rgb["pixel_values"])
+
+    def test_inspect_checkpoint_dir_and_backend_status_without_mlx_vlm(self, tmp_path, monkeypatch):
+        """WHY: M2 runs mlx-vlm==0.6.3 (no rfdetr module) — checkpoint inspection
+        and Apache-2.0 validation must still succeed and report standalone_compat."""
+        import struct
+
+        from visionbrain import rfdetr_inference as rfi
+        from visionbrain.rfdetr_compat import RFDETRModelConfig, inspect_checkpoint_dir
+
+        def _write_minimal_safetensors(dst: Path, shapes: dict[str, tuple[int, ...]]) -> None:
+            header: dict[str, object] = {}
+            payload = bytearray()
+            offset = 0
+            for name, shape in shapes.items():
+                arr = np.zeros(shape, dtype=np.float32)
+                raw = arr.tobytes()
+                header[name] = {
+                    "dtype": "F32",
+                    "shape": list(shape),
+                    "data_offsets": [offset, offset + len(raw)],
+                }
+                payload.extend(raw)
+                offset += len(raw)
+            header_bytes = json.dumps(header).encode("utf-8")
+            dst.write_bytes(struct.pack("<Q", len(header_bytes)) + header_bytes + bytes(payload))
+
+        ckpt = tmp_path / "rfdetr_small_ok"
+        ckpt.mkdir()
+        _write_minimal_safetensors(
+            ckpt / "model.safetensors",
+            {
+                "model.backbone.0.projector.stages.0.0.cv1.conv.weight": (4, 8, 1, 1),
+                "model.backbone.0.encoder.encoder.embeddings.patch_embeddings.projection.weight": (
+                    8,
+                    3,
+                    14,
+                    14,
+                ),
+            },
+        )
+        cfg = RFDETRModelConfig.for_variant("rfdetr-small", num_classes=2)
+        (ckpt / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+        (ckpt / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "config": {
+                        "image_mean": [0.485, 0.456, 0.406],
+                        "image_std": [0.229, 0.224, 0.225],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (ckpt / "class_names.json").write_text(json.dumps(["person", "vehicle"]), encoding="utf-8")
+
+        # Simulate mlx-vlm==0.6.3 where mlx_vlm.models.rfdetr.generate is absent
+        monkeypatch.setitem(sys.modules, "mlx_vlm.models.rfdetr.generate", None)
+
+        status = rfi.backend_status()
+        assert status["mlx_vlm_inference"] is False
+        assert status["standalone_compat"] is True
+        assert status["active_backend"] == "standalone_compat"
+
+        rep = rfi.inspect_checkpoint(ckpt)
+        assert rep.valid is True
+        assert rep.apache2_ready is True
+        assert rep.variant == "rfdetr-small"
+        assert rep.weight_layout == "pytorch_oihw"
+        assert rep.tensor_count == 2
+        assert rep.class_names == ["person", "vehicle"]
+        assert rep.backend == "standalone_compat"
+        assert rep.errors == []
+
+        # load() gives an actionable RuntimeError instead of an opaque ImportError
+        with pytest.raises(RuntimeError, match="rfdetr_compat"):
+            rfi.load(str(ckpt))
+
+        # Corrupt class_names.json (dict instead of flat list) -> invalid!
+        (ckpt / "class_names.json").write_text(json.dumps({"0": "person"}), encoding="utf-8")
+        bad_names = inspect_checkpoint_dir(ckpt)
+        assert bad_names.valid is False
+        assert bad_names.apache2_ready is False
+        assert any("class_names.json" in e for e in bad_names.errors)
+
+        # PML variant in config.json -> rejected by zero-AGPL / zero-PML guard!
+        (ckpt / "class_names.json").write_text(json.dumps(["person"]), encoding="utf-8")
+        pml_cfg = cfg.to_dict()
+        pml_cfg["architecture"] = "rfdetr-seg-2xl"
+        (ckpt / "config.json").write_text(json.dumps(pml_cfg), encoding="utf-8")
+        bad_lic = inspect_checkpoint_dir(ckpt)
+        assert bad_lic.valid is False
+        assert bad_lic.apache2_ready is False
+        assert any("PML" in e for e in bad_lic.errors)
+
+        # Truncated safetensors -> caught without raising unhandled exceptions
+        (ckpt / "model.safetensors").write_bytes(b"short")
+        corrupt = inspect_checkpoint_dir(ckpt)
+        assert corrupt.valid is False
+        assert any("model.safetensors" in e for e in corrupt.errors)
+

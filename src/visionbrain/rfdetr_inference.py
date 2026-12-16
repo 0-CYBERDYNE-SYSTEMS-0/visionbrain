@@ -31,6 +31,18 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from .detection_core import labels_compatible
+from .rfdetr_compat import (
+    APACHE_2_VARIANTS,
+    CheckpointInspection,
+    RFDETRImagePreprocessor,
+    RFDETRModelConfig,
+    inspect_checkpoint_dir,
+    mlx_vlm_rfdetr_available,
+    preprocess_rfdetr_image,
+    sanitize_rfdetr_weights,
+)
+
+inspect_checkpoint = inspect_checkpoint_dir
 
 log = logging.getLogger("visionbrain.rfdetr_inference")
 
@@ -85,13 +97,38 @@ _predictors: dict[str, Any] = {}
 
 
 def available() -> bool:
-    """True when this interpreter's mlx_vlm ships the RF-DETR model."""
-    try:
-        import mlx_vlm.models.rfdetr.generate  # noqa: F401
+    """True when this interpreter's mlx_vlm ships the RF-DETR live inference model."""
+    return mlx_vlm_rfdetr_available()
 
-        return True
+
+def compat_available() -> bool:
+    """True when standalone Apache-2.0 config/inspect/preprocess/sanitize compat is available."""
+    return True
+
+
+def backend_status() -> dict[str, Any]:
+    """Report RF-DETR backend availability (live ``mlx_vlm`` vs standalone compat).
+
+    Allows callers on ``mlx-vlm==0.6.3`` (SAM 3.1 / Gemma 4 production pin) or
+    minimal CI hosts without ``mlx_vlm`` to inspect checkpoints, preprocess
+    frames, and sanitize weights while cleanly detecting whether live MLX
+    RF-DETR inference is available.
+    """
+    mlx_ok = available()
+    mlx_vlm_version: Optional[str] = None
+    try:
+        import mlx_vlm  # type: ignore
+
+        mlx_vlm_version = str(getattr(mlx_vlm, "__version__", "") or "") or None
     except Exception:
-        return False
+        mlx_vlm_version = None
+    return {
+        "mlx_vlm_inference": mlx_ok,
+        "standalone_compat": True,
+        "active_backend": "mlx_vlm" if mlx_ok else "standalone_compat",
+        "mlx_vlm_version": mlx_vlm_version,
+        "supported_variants": sorted(APACHE_2_VARIANTS),
+    }
 
 
 def _clamp01(value: float) -> float:
@@ -210,9 +247,16 @@ def load(model_dir: str):
         path = Path(key)
         if not (path / "model.safetensors").is_file():
             raise FileNotFoundError(f"no model.safetensors in {key}")
-        from mlx_vlm.models.rfdetr.generate import RFDETRPredictor
-        from mlx_vlm.models.rfdetr.processing_rfdetr import RFDETRProcessor
-        from mlx_vlm.utils import get_model_path, load_model
+        try:
+            from mlx_vlm.models.rfdetr.generate import RFDETRPredictor
+            from mlx_vlm.models.rfdetr.processing_rfdetr import RFDETRProcessor
+            from mlx_vlm.utils import get_model_path, load_model
+        except Exception as exc:
+            raise RuntimeError(
+                "RF-DETR live MLX inference requires mlx_vlm.models.rfdetr "
+                "(standalone inspection, preprocessing, and weight sanitization "
+                "remain available via visionbrain.rfdetr_compat)"
+            ) from exc
 
         model = load_model(get_model_path(key))
         processor = RFDETRProcessor.from_pretrained(key)
