@@ -375,7 +375,7 @@ def check_python_imports(repo_root: Path) -> tuple[list[Violation], int]:
                 elif isinstance(node, ast.Call):
                     func = node.func
                     is_dyn_import = (
-                        (isinstance(func, ast.Name) and func.id == "__import__")
+                        (isinstance(func, ast.Name) and func.id in {"__import__", "import_module"})
                         or (isinstance(func, ast.Attribute) and func.attr == "import_module")
                     )
                     if is_dyn_import:

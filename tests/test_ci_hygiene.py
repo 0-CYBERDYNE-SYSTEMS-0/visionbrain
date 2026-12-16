@@ -147,6 +147,7 @@ class TestSyntheticGateViolations:
             ("import fitz\n", 1),
             ("from pymupdf import open as pdf_open\n", 1),
             ("import importlib\nmod = importlib.import_module('ultralytics.models')\n", 2),
+            ("from importlib import import_module\nmod = import_module('ultralytics')\n", 2),
             ("m = __import__('fitz')\n", 1),
         ],
     )
