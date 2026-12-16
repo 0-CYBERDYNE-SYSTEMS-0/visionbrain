@@ -8,10 +8,14 @@ Launch: python -m visionbrain ui
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import io
 import json
+import math
+import platform
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -19,7 +23,8 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -744,6 +749,186 @@ async def stream_job(jid: str, request: Request):
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+# ── v2 Privacy blur-on-export (pure PIL, zero AGPL) ───────────────────────────
+DEFAULT_PRIVACY_BLUR_LABELS: tuple[str, ...] = (
+    "person",
+    "face",
+    "license plate",
+    "plate",
+    "head",
+)
+_MAX_EXPORT_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB cap for optional inline image_b64
+
+
+def _normalize_blur_label(label: Any) -> str:
+    return re.sub(r"[_\-\s]+", " ", str(label or "").strip().lower()).strip()
+
+
+def _label_matches_blur(label: Any, targets: Sequence[str]) -> bool:
+    norm = _normalize_blur_label(label)
+    if not norm:
+        return False
+    tokens = set(re.findall(r"[a-z0-9]+", norm))
+    for raw_target in targets:
+        target = _normalize_blur_label(raw_target)
+        if not target:
+            continue
+        if norm == target:
+            return True
+        if " " not in target:
+            if target in tokens:
+                return True
+        elif re.search(rf"(?<![a-z0-9]){re.escape(target)}(?![a-z0-9])", norm):
+            return True
+    return False
+
+
+def _extract_blur_box(item: dict[str, Any], img_w: int, img_h: int) -> Optional[tuple[int, int, int, int]]:
+    from_box_key = False
+    raw_box = item.get("bbox_xyxy")
+    if raw_box is None:
+        raw_box = item.get("box")
+        from_box_key = raw_box is not None
+    if raw_box is None and all(k in item for k in ("x1", "y1", "x2", "y2")):
+        raw_box = [item["x1"], item["y1"], item["x2"], item["y2"]]
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+        return None
+    coords: list[float] = []
+    for i in range(4):
+        v = raw_box[i]
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None
+        coords.append(fv)
+    bx1, by1, bx2, by2 = coords
+    # Normalized 0..1 coordinates (or slightly-overshooting fractional normalized 'box');
+    # otherwise treat as pixel coordinates and clamp to image bounds.
+    is_norm = max(img_w, img_h) > 1 and (
+        all(0.0 <= v <= 1.0 for v in coords)
+        or (
+            from_box_key
+            and all(-0.5 <= v <= 1.5 for v in coords)
+            and any(not v.is_integer() for v in coords)
+        )
+    )
+    if is_norm:
+        bx1, bx2 = bx1 * img_w, bx2 * img_w
+        by1, by2 = by1 * img_h, by2 * img_h
+    x1, x2 = sorted((bx1, bx2))
+    y1, y2 = sorted((by1, by2))
+    ix1 = max(0, min(img_w, int(math.floor(x1))))
+    iy1 = max(0, min(img_h, int(math.floor(y1))))
+    ix2 = max(0, min(img_w, int(math.ceil(x2))))
+    iy2 = max(0, min(img_h, int(math.ceil(y2))))
+    if ix2 <= ix1 or iy2 <= iy1:
+        return None
+    return (ix1, iy1, ix2, iy2)
+
+
+def apply_privacy_blur(
+    image_bytes: bytes,
+    items: list[dict[str, Any]],
+    *,
+    blur_labels: Sequence[str] = DEFAULT_PRIVACY_BLUR_LABELS,
+) -> bytes:
+    """Blur pixels strictly inside boxes matching ``blur_labels`` (pure PIL, zero AGPL).
+
+    Decodes JPEG/PNG/WEBP bytes, locates items whose normalized label matches
+    any entry in ``blur_labels`` (exact or word-token match), clamps normalized
+    0-1 or pixel ``[x1, y1, x2, y2]`` boxes to image bounds, applies strong
+    pixelation + Gaussian blur strictly inside each cropped ROI (leaving pixels
+    outside completely untouched), and re-encodes in the source image format.
+    """
+    from PIL import Image, ImageFilter
+
+    if not image_bytes:
+        raise ValueError("image_bytes must not be empty")
+    normalized_targets = tuple(t for t in (_normalize_blur_label(x) for x in blur_labels) if t)
+    if not items or not normalized_targets:
+        return bytes(image_bytes)
+
+    with Image.open(io.BytesIO(image_bytes)) as opened:
+        orig_fmt = (opened.format or "JPEG").upper()
+        img_w, img_h = opened.size
+        boxes: list[tuple[int, int, int, int]] = []
+        for det in items:
+            if not isinstance(det, dict):
+                continue
+            if not _label_matches_blur(det.get("label"), normalized_targets):
+                continue
+            box = _extract_blur_box(det, img_w, img_h)
+            if box is not None:
+                boxes.append(box)
+        if not boxes:
+            return bytes(image_bytes)
+        img = opened.copy()
+
+    if img.mode in ("P", "1"):
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    if orig_fmt in ("JPG", "JPEG") and img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+
+    resample_bilinear = getattr(Image, "Resampling", Image).BILINEAR
+    resample_nearest = getattr(Image, "Resampling", Image).NEAREST
+    for ix1, iy1, ix2, iy2 in boxes:
+        bw = ix2 - ix1
+        bh = iy2 - iy1
+        roi = img.crop((ix1, iy1, ix2, iy2))
+        px_w = max(1, min(bw, max(4, bw // 10)))
+        px_h = max(1, min(bh, max(4, bh // 10)))
+        blurred = roi.resize((px_w, px_h), resample_bilinear).resize((bw, bh), resample_nearest)
+        radius = max(4.0, min(32.0, min(bw, bh) / 5.0))
+        blurred = blurred.filter(ImageFilter.GaussianBlur(radius=radius))
+        img.paste(blurred, (ix1, iy1))
+
+    out = io.BytesIO()
+    if orig_fmt == "PNG":
+        img.save(out, format="PNG")
+    elif orig_fmt == "WEBP":
+        img.save(out, format="WEBP", quality=92)
+    else:
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        img.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+
+def _collect_raw_blur_items(payload: dict[str, Any], target_frame_index: int) -> list[dict[str, Any]]:
+    """Collect raw detections for *target_frame_index* (unfiltered by class/min_conf) for privacy redaction."""
+    if isinstance(payload.get("frames"), list):
+        for idx, fr in enumerate(payload["frames"]):
+            if not isinstance(fr, dict):
+                continue
+            fi = int(fr.get("frame_index", idx))
+            if fi == target_frame_index:
+                return [d for d in (fr.get("detections") or fr.get("items") or []) if isinstance(d, dict)]
+        for fr in payload["frames"]:
+            if isinstance(fr, dict):
+                return [d for d in (fr.get("detections") or fr.get("items") or []) if isinstance(d, dict)]
+        return []
+    if isinstance(payload.get("items"), list):
+        out: list[dict[str, Any]] = []
+        for item in payload["items"]:
+            if isinstance(item, dict) and isinstance(item.get("detections"), list):
+                out.extend(d for d in item["detections"] if isinstance(d, dict))
+            elif isinstance(item, dict):
+                out.append(item)
+        return out
+    return []
+
+
+def _inspect_image_meta(image_bytes: bytes) -> tuple[str, int, int]:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image_bytes)) as opened:
+        fmt = (opened.format or "JPEG").upper()
+        w, h = opened.size
+    ext = ".png" if fmt == "PNG" else ".webp" if fmt == "WEBP" else ".jpg"
+    return ext, int(w), int(h)
+
+
 # ── v2 Dataset export (CSV + Apache-2.0 RF-DETR COCO ZIP) ─────────────────────
 def _parse_resolution(meta: dict[str, Any]) -> tuple[int, int]:
     res = meta.get("resolution")
@@ -878,17 +1063,28 @@ def _build_coco_zip_export(
     img_w: int,
     img_h: int,
     stem: str,
+    *,
+    privacy_blur: bool = False,
+    blur_labels: Sequence[str] = DEFAULT_PRIVACY_BLUR_LABELS,
+    embedded_images: Optional[dict[int, tuple[str, bytes, int, int]]] = None,
 ) -> bytes:
     classes = sorted({r["label"] for r in rows})
     cat_map = {name: i + 1 for i, name in enumerate(classes)}
     categories = [{"id": cid, "name": name, "supercategory": "object"} for name, cid in cat_map.items()]
 
-    frame_ids = sorted({r["frame_index"] for r in rows})
+    embedded = embedded_images or {}
+    frame_ids = sorted({r["frame_index"] for r in rows} | set(embedded.keys()))
     img_map = {fi: i + 1 for i, fi in enumerate(frame_ids)}
-    images = [
-        {"id": iid, "file_name": f"frame_{fi:06d}.jpg", "width": img_w, "height": img_h}
-        for fi, iid in img_map.items()
-    ]
+    images = []
+    embedded_files: list[tuple[str, bytes]] = []
+    for fi, iid in img_map.items():
+        if fi in embedded:
+            ext, img_bytes, ew, eh = embedded[fi]
+            fname = f"frame_{fi:06d}{ext}"
+            images.append({"id": iid, "file_name": fname, "width": ew, "height": eh})
+            embedded_files.append((fname, img_bytes))
+        else:
+            images.append({"id": iid, "file_name": f"frame_{fi:06d}.jpg", "width": img_w, "height": img_h})
 
     annotations = []
     for idx, r in enumerate(rows, start=1):
@@ -920,7 +1116,7 @@ def _build_coco_zip_export(
         "annotations": annotations,
         "categories": categories,
     }
-    dataset_manifest = {
+    dataset_manifest: dict[str, Any] = {
         "classes": classes,
         "id_to_name": {str(cid): name for name, cid in cat_map.items()},
         "count": len(classes),
@@ -928,7 +1124,11 @@ def _build_coco_zip_export(
         "num_images": len(images),
         "license": "Apache-2.0",
         "zero_agpl": True,
+        "privacy_blur": bool(privacy_blur),
+        "blur_labels": list(blur_labels) if privacy_blur else [],
     }
+    if embedded_files:
+        dataset_manifest["embedded_images"] = [fname for fname, _ in embedded_files]
     readme = (
         "VisionBrain v2 — Apache-2.0 RF-DETR Fine-Tuning Export (COCO 1.0)\n"
         "==================================================================\n\n"
@@ -953,6 +1153,8 @@ def _build_coco_zip_export(
         zf.writestr("class_names.json", json.dumps(classes, indent=2))
         zf.writestr("dataset_manifest.json", json.dumps(dataset_manifest, indent=2))
         zf.writestr("README_COLAB.txt", readme)
+        for fname, img_bytes in embedded_files:
+            zf.writestr(fname, img_bytes)
     return out.getvalue()
 
 
@@ -983,11 +1185,30 @@ async def export_dataset_v2(request: Request) -> Response:
             raise HTTPException(400, "classes must be a list of strings")
         class_filter = {c.strip().lower() for c in raw_classes if c.strip()}
 
+    privacy_blur = body.get("privacy_blur", False)
+    if not isinstance(privacy_blur, bool):
+        raise HTTPException(400, "privacy_blur must be a boolean")
+
+    raw_blur_labels = body.get("blur_labels")
+    if raw_blur_labels is None:
+        blur_labels = list(DEFAULT_PRIVACY_BLUR_LABELS)
+    else:
+        if not isinstance(raw_blur_labels, list) or not all(isinstance(c, str) for c in raw_blur_labels):
+            raise HTTPException(400, "blur_labels must be a list of strings")
+        blur_labels = [c.strip() for c in raw_blur_labels if c.strip()]
+
     job_id = body.get("job_id")
+    job_image_path: Optional[Path] = None
     if job_id is not None:
         if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
             raise HTTPException(400, "Invalid job_id")
         det_path = _result_path(job_id, "json")
+        job_rec = _jobs.get(job_id) or {}
+        raw_img_ref = (job_rec.get("results") or {}).get("image")
+        if isinstance(raw_img_ref, str) and raw_img_ref:
+            cand = Path(raw_img_ref)
+            if cand.is_file():
+                job_image_path = cand
         try:
             raw = await asyncio.to_thread(det_path.read_text)
             payload = json.loads(raw)
@@ -1004,6 +1225,19 @@ async def export_dataset_v2(request: Request) -> Response:
     else:
         raise HTTPException(400, "Provide either 'job_id' or 'items'")
 
+    inline_image_bytes: Optional[bytes] = None
+    if fmt == "coco_zip" and body.get("image_b64") is not None:
+        raw_b64 = body.get("image_b64")
+        if not isinstance(raw_b64, str) or not raw_b64.strip():
+            raise HTTPException(400, "image_b64 must be a non-empty base64 string")
+        cleaned_b64 = raw_b64.split(",", 1)[1] if raw_b64.startswith("data:") and "," in raw_b64 else raw_b64
+        try:
+            inline_image_bytes = base64.b64decode("".join(cleaned_b64.split()), validate=True)
+        except Exception as exc:
+            raise HTTPException(400, "Invalid base64 image_b64") from exc
+        if not inline_image_bytes or len(inline_image_bytes) > _MAX_EXPORT_IMAGE_BYTES:
+            raise HTTPException(400, "image_b64 exceeds allowed size")
+
     rows, img_w, img_h = await asyncio.to_thread(
         _collect_export_rows, payload, min_conf, class_filter
     )
@@ -1014,12 +1248,271 @@ async def export_dataset_v2(request: Request) -> Response:
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{stem}_detections.csv"'},
         )
-    data = await asyncio.to_thread(_build_coco_zip_export, rows, img_w, img_h, stem)
+
+    def _prepare_embedded_images() -> dict[int, tuple[str, bytes, int, int]]:
+        raw_bytes: Optional[bytes] = inline_image_bytes
+        if raw_bytes is None and job_image_path is not None and job_image_path.is_file():
+            raw_bytes = job_image_path.read_bytes()
+        if not raw_bytes:
+            return {}
+        target_fi = rows[0]["frame_index"] if rows else 0
+        if isinstance(payload.get("frames"), list) and payload["frames"]:
+            first_fr = payload["frames"][0]
+            if isinstance(first_fr, dict):
+                target_fi = int(first_fr.get("frame_index", 0))
+        final_bytes = raw_bytes
+        if privacy_blur:
+            blur_items = _collect_raw_blur_items(payload, target_fi)
+            final_bytes = apply_privacy_blur(raw_bytes, blur_items, blur_labels=blur_labels)
+        ext, ew, eh = _inspect_image_meta(final_bytes)
+        return {target_fi: (ext, final_bytes, ew, eh)}
+
+    try:
+        embedded_images = await asyncio.to_thread(_prepare_embedded_images)
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid export image: {exc}") from exc
+
+    data = await asyncio.to_thread(
+        _build_coco_zip_export,
+        rows,
+        img_w,
+        img_h,
+        stem,
+        privacy_blur=privacy_blur,
+        blur_labels=blur_labels,
+        embedded_images=embedded_images,
+    )
     return Response(
         content=data,
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{stem}_coco_rfdetr.zip"'},
     )
+
+
+# ── v2 Redacted Support Diagnostics (zero secrets, zero raw uploads/images) ───
+_DIAG_SCHEMA_VERSION = "1.0"
+_DIAG_REDACTED = "***"
+_DIAG_SENSITIVE_KEYS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "key",
+    "authorization",
+    "cookie",
+    "credential",
+)
+_DIAG_SAFE_BOOL_KEYS: frozenset[str] = frozenset({"has_key", "api_key_configured"})
+_DIAG_MEDIA_KEYS: frozenset[str] = frozenset({
+    "jpeg", "jpeg_b64", "jpeg_bytes", "image_b64", "image_bytes",
+    "raw_frame", "frame_bytes", "pixel_data", "mask_data",
+})
+_DIAG_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
+_DIAG_URL_SCHEME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
+_DIAG_FALLBACK_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s]+)@")
+_DIAG_QUERY_SECRET_RE = re.compile(
+    r"([?&][A-Za-z0-9_.-]*(?:token|secret|key|password|passwd|auth|cookie|credential|sig|signature)=)[^&#\s'\"]+",
+    re.IGNORECASE,
+)
+_DIAG_QUOTED_HEADER_RE = re.compile(
+    r"([\"'](?:set-cookie|cookie|authorization)[\"']\s*:\s*)(?:\"[^\"]*\"|'[^']*')",
+    re.IGNORECASE,
+)
+_DIAG_UNQUOTED_HEADER_RE = re.compile(
+    r"((?:^|[\r\n\s;])(?:set-cookie|cookie|authorization)\s*:\s*)[^\r\n]+",
+    re.IGNORECASE,
+)
+_DIAG_AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic|ApiKey|Token)\s+\S+", re.IGNORECASE)
+_DIAG_INLINE_KV_RE = re.compile(
+    r"([\"']?\b[A-Za-z0-9_.-]*(?:token|secret|password|passwd|api_key|apikey|credential|key)[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)",
+    re.IGNORECASE,
+)
+_DIAG_DATA_URI_RE = re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", re.IGNORECASE)
+_DIAG_B64_JPEG_RE = re.compile(r"(?<![A-Za-z0-9+/])/9j/[A-Za-z0-9+/=\r\n]{20,}")
+_DIAG_ESCAPED_JPEG_RE = re.compile(r"\\xff\\xd8", re.IGNORECASE)
+
+
+def _redact_diag_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        query = _DIAG_QUERY_SECRET_RE.sub(r"\1" + _DIAG_REDACTED, "?" + parts.query)[1:] if parts.query else ""
+        if parts.username is not None or parts.password is not None:
+            host = parts.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parts.port}" if parts.port is not None else ""
+            creds = "***:***" if parts.password is not None else "***"
+            netloc = f"{creds}@{host}{port}"
+        else:
+            netloc = parts.netloc
+        return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    except ValueError:
+        def _mask(match: re.Match[str]) -> str:
+            creds = "***:***" if ":" in match.group(2) else "***"
+            return f"{match.group(1)}{creds}@"
+
+        out = _DIAG_FALLBACK_USERINFO_RE.sub(_mask, url, count=1)
+        return _DIAG_QUERY_SECRET_RE.sub(r"\1" + _DIAG_REDACTED, out)
+
+
+def _redact_diag_string(text: str) -> str:
+    raw = str(text)
+    if "\xff\xd8" in raw or _DIAG_ESCAPED_JPEG_RE.search(raw):
+        return "<redacted-binary-image>"
+    out = _DIAG_DATA_URI_RE.sub("<redacted-image-data-uri>", raw)
+    out = _DIAG_B64_JPEG_RE.sub("<redacted-jpeg-b64>", out)
+    out = _DIAG_URL_RE.sub(lambda m: _redact_diag_url(m.group(0)), out)
+    out = _DIAG_QUERY_SECRET_RE.sub(r"\1" + _DIAG_REDACTED, out)
+    out = _DIAG_QUOTED_HEADER_RE.sub(r'\1"' + _DIAG_REDACTED + '"', out)
+    out = _DIAG_UNQUOTED_HEADER_RE.sub(r"\1" + _DIAG_REDACTED, out)
+    out = _DIAG_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} {_DIAG_REDACTED}", out)
+    out = _DIAG_INLINE_KV_RE.sub(r"\1" + _DIAG_REDACTED, out)
+    return out
+
+
+def _redact_diag_value(obj: Any, *, _depth: int = 0) -> Any:
+    if _depth >= 16:
+        return "<redacted-depth-limit>"
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return f"<redacted-bytes len={len(obj)}>"
+    if isinstance(obj, str):
+        return _redact_diag_string(obj)
+    if isinstance(obj, Path):
+        return _redact_diag_string(str(obj))
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            raw_key = str(k)
+            low = raw_key.strip().lower()
+            safe_key = _redact_diag_string(raw_key)
+            if low in _DIAG_MEDIA_KEYS:
+                cleaned[safe_key] = "<redacted-media>"
+            elif low in _DIAG_SAFE_BOOL_KEYS and isinstance(v, bool):
+                cleaned[safe_key] = v
+            elif low and not _DIAG_URL_SCHEME_RE.match(low) and any(s in low for s in _DIAG_SENSITIVE_KEYS):
+                cleaned[safe_key] = _DIAG_REDACTED
+            else:
+                cleaned[safe_key] = _redact_diag_value(v, _depth=_depth + 1)
+        return cleaned
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_redact_diag_value(item, _depth=_depth + 1) for item in obj]
+    return _redact_diag_string(repr(obj))
+
+
+def _build_v2_diagnostics() -> dict[str, Any]:
+    """Assemble a strictly redacted JSON-safe support diagnostics payload."""
+    from . import __version__ as vb_version
+    from .gemma_inference import available_backend, custom_backend_configured, load_vlm_settings
+    from .rfdetr_compat import APACHE_2_VARIANTS, mlx_vlm_rfdetr_available
+
+    now = time.time()
+    q = _queue()
+    active_count = len(getattr(q, "_active", ()))
+    queued_count = int(q.queued_count)
+    capacity = int(getattr(q, "_capacity", service.max_jobs()))
+
+    by_status: dict[str, int] = {}
+    for job in list(_jobs.values()):
+        st = str(job.get("status") or "unknown")
+        by_status[st] = by_status.get(st, 0) + 1
+
+    try:
+        disk_root = WORK_DIR if WORK_DIR.exists() else Path.cwd()
+        disk_free_mb = round(shutil.disk_usage(str(disk_root)).free / (1024.0 * 1024.0), 1)
+    except OSError:
+        disk_free_mb = 0.0
+
+    try:
+        vlm_settings = load_vlm_settings()
+        vlm_custom = custom_backend_configured()
+        vlm_active = available_backend() or "none"
+    except Exception:
+        vlm_settings = {"base_url": "", "model": "", "api_key": ""}
+        vlm_custom = False
+        vlm_active = "none"
+
+    rf_mlx_ok = mlx_vlm_rfdetr_available()
+
+    payload = {
+        "schema_version": _DIAG_SCHEMA_VERSION,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "package_version": vb_version,
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "uptime_s": round(max(0.0, now - app.state.started_at), 3),
+        "auth_enabled": service.token_enabled(),
+        "queue": {
+            "active": active_count,
+            "queued": queued_count,
+            "capacity": capacity,
+            "total_jobs": len(_jobs),
+            "by_status": by_status,
+        },
+        "disk_free_mb": disk_free_mb,
+        "vlm_backend": {
+            "backend": vlm_active,
+            "custom_configured": vlm_custom,
+            "base_url": vlm_settings.get("base_url", ""),
+            "model": vlm_settings.get("model", ""),
+            "has_key": bool(vlm_settings.get("api_key")),
+        },
+        "rfdetr_compat": {
+            "mlx_vlm_available": rf_mlx_ok,
+            "backend": "mlx_vlm" if rf_mlx_ok else "standalone_compat",
+            "apache2_variants": sorted(APACHE_2_VARIANTS),
+            "zero_agpl": True,
+        },
+    }
+    return _redact_diag_value(payload)
+
+
+def _build_v2_diagnostics_zip(bundle: dict[str, Any]) -> bytes:
+    diag_json = json.dumps(bundle, indent=2, sort_keys=True, ensure_ascii=False)
+    readme = "\n".join(
+        [
+            "VisionBrain Support Diagnostics Bundle",
+            "======================================",
+            f"Schema Version : {bundle.get('schema_version', _DIAG_SCHEMA_VERSION)}",
+            f"Generated (UTC): {bundle.get('timestamp_utc', '')}",
+            f"Platform       : {bundle.get('platform', '')}",
+            "",
+            "Contents:",
+            "- diagnostics.json : Redacted service health, queue stats, VLM & RF-DETR compat.",
+            "- README.txt       : Bundle metadata and privacy guarantee.",
+            "",
+            "Privacy & Redaction Guarantee:",
+            "- All tokens, API keys, secrets, passwords, cookies, and Authorization",
+            "  headers are scrubbed (VB_TOKEN never leaves the server).",
+            "- No uploaded files, raw images, or job stdout logs are included.",
+            "",
+        ]
+    )
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("diagnostics.json", diag_json.encode("utf-8"))
+        zf.writestr("README.txt", readme.encode("utf-8"))
+    return out.getvalue()
+
+
+@app.get("/api/v2/diagnostics")
+async def diagnostics_v2(format: str = "json") -> Response:
+    fmt = str(format or "json").strip().lower()
+    if fmt not in ("json", "zip"):
+        raise HTTPException(400, "format must be 'json' or 'zip'")
+    bundle = await asyncio.to_thread(_build_v2_diagnostics)
+    if fmt == "zip":
+        data = await asyncio.to_thread(_build_v2_diagnostics_zip, bundle)
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="visionbrain-diagnostics.zip"'},
+        )
+    return JSONResponse(bundle)
 
 
 # ── File serving ───────────────────────────────────────────────────────────────

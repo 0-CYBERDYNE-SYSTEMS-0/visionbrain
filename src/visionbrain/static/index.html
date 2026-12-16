@@ -220,7 +220,7 @@ kbd{background:var(--canvas);border:1px solid var(--rule-strong);border-radius:2
           <div class="seg"><button id="live-mode-hub" class="active" onclick="liveSetMode('hub')">FIELD HUB</button><button id="live-mode-local" onclick="liveSetMode('local')">LOCAL ENGINE</button></div>
           <div id="live-hub-row" style="display:flex;flex-direction:column;gap:6px">
             <div class="row nowrap"><input type="text" id="live-hub-url" placeholder="ws://100.72.41.118:8765" spellcheck="false"><button id="live-connect" class="btn solid" onclick="liveToggle()">CONNECT</button></div>
-            <input type="password" id="live-hub-token" placeholder="optional hub token" autocomplete="off">
+            <div class="row nowrap"><input type="password" id="live-hub-token" placeholder="optional hub token" autocomplete="off"><select id="live-source-filter" style="width:132px;flex-shrink:0" onchange="liveSourceFilterChange()" title="Filter detections by camera source"><option value="*">All sources</option></select></div>
           </div>
           <div id="live-local-panel" style="display:none;flex-direction:column;gap:6px">
             <div class="grid2">
@@ -311,7 +311,7 @@ kbd{background:var(--canvas);border:1px solid var(--rule-strong);border-radius:2
 
 <footer id="runs-bar">
   <span class="lbl">RUNS</span><div id="runs-list"><span class="hint">no completed runs yet</span></div>
-  <button class="btn sm" id="btn-dl-video" onclick="downloadResult('video')" disabled>↓ MP4</button><button class="btn sm" id="btn-dl-json" onclick="downloadResult('json')" disabled>↓ JSON</button><button class="btn sm" id="btn-dl-report" onclick="downloadResult('report')" disabled>↓ REPORT</button><button class="btn sm" id="btn-exp-csv" onclick="exportDataset('csv')" disabled>↓ CSV</button><button class="btn sm primary" id="btn-exp-coco" onclick="exportDataset('coco_zip')" disabled>↓ COCO ZIP</button>
+  <label class="tog" title="Blur persons, faces &amp; plates on export &amp; PNG snapshot"><input type="checkbox" id="export-privacy-blur"><span>PRIVACY BLUR</span></label><button class="btn sm" id="btn-dl-video" onclick="downloadResult('video')" disabled>↓ MP4</button><button class="btn sm" id="btn-dl-json" onclick="downloadResult('json')" disabled>↓ JSON</button><button class="btn sm" id="btn-dl-report" onclick="downloadResult('report')" disabled>↓ REPORT</button><button class="btn sm" id="btn-exp-csv" onclick="exportDataset('csv')" disabled>↓ CSV</button><button class="btn sm primary" id="btn-exp-coco" onclick="exportDataset('coco_zip')" disabled>↓ COCO ZIP</button>
 </footer>
 </div>
 
@@ -325,6 +325,7 @@ kbd{background:var(--canvas);border:1px solid var(--rule-strong);border-radius:2
     <div class="row"><button class="btn primary" id="btn-vlm-save" onclick="saveVlmBackend()">SAVE BACKEND</button><button class="btn" onclick="checkStatus()">↻ REFRESH</button></div>
   </div>
   <div class="card"><div class="card-h"><span>ACCESS TOKEN (VB_TOKEN)</span></div><div class="row nowrap"><input type="password" id="cfg-vb-token" placeholder="stored in browser localStorage"><button class="btn" onclick="saveServerToken()">SAVE</button></div></div>
+  <div class="card"><div class="card-h"><span>SUPPORT DIAGNOSTICS</span><span class="hint">redacted · zero secrets/images</span></div><div class="row"><button class="btn primary" id="btn-export-diagnostics" onclick="downloadDiagnostics()">↓ DIAGNOSTICS ZIP</button></div></div>
 </div></div>
 
 <div class="modal-backdrop" id="modal-help" onclick="if(event.target===this)toggleModal('modal-help')"><div class="modal-box">
@@ -358,7 +359,7 @@ const LIVE = {
   adaptive: { enabled: false, intent: '', state: 'off', targets: [], excluded: [], reason: '', provider: '', latency_ms: null, alert: '' },
   layers: Object.assign({}, LAYERS_DEF, loadJson(LAYERS_KEY, {})),
   presets: Array.isArray(loadJson(PRESETS_KEY, null)) ? loadJson(PRESETS_KEY, PRESETS_DEF) : [...PRESETS_DEF],
-  presetIdx: -1, paused: false, pausedPrompts: '', lastDets: [], lastDetsAt: 0,
+  presetIdx: -1, paused: false, pausedPrompts: '', lastDets: [], lastDetsAt: 0, lastDetSource: '', sourceFilter: '*', sources: [], detsBySource: {}, latestAnyDets: null,
   lastFrame: null, pendingJpegView: null, decodeInFlight: false, rafScheduled: false,
   frameW: 0, frameH: 0, cssW: 0, cssH: 0, dpr: 1, connectedAt: null, startingAt: null, lastFrameAt: null, ask: null,
   zones: [], targets: [], drawMode: 'off', rectStart: null, lineStart: null, pointerNow: null, zoneSeq: 0, targetSeq: 0,
@@ -626,16 +627,21 @@ function downloadResult(kind) {
   const res = S.jobResults[S.lastJobId] || {}, rk = (kind === 'json' && !res.json && res.fast_json) ? 'fast_json' : kind;
   const a = document.createElement('a'); a.href = withToken(`/api/job/${S.lastJobId}/file/${rk}`); a.download = `visionbrain_${S.lastJobId}_${rk}`; a.click();
 }
+function saveBlob(blob, name) { const u = URL.createObjectURL(blob), a = document.createElement('a'); a.href = u; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 10000); }
 async function exportDataset(format, directItems) {
-  const body = directItems ? { items: directItems, format, min_conf: parseFloat(g('live-thresh').value) || 0, width: LIVE.frameW || 1280, height: LIVE.frameH || 720 } : { job_id: S.lastJobId, format, min_conf: parseFloat(g('det-min-conf').value) || 0 };
+  const privacy_blur = !!(g('export-privacy-blur') && g('export-privacy-blur').checked);
+  const body = directItems ? { items: directItems, format, min_conf: parseFloat(g('live-thresh').value) || 0, width: LIVE.frameW || 1280, height: LIVE.frameH || 720, privacy_blur } : { job_id: S.lastJobId, format, min_conf: parseFloat(g('det-min-conf').value) || 0, privacy_blur };
   if (!directItems && !S.lastJobId) return;
   try {
     const r = await authFetch('/api/v2/export/dataset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const url = URL.createObjectURL(await r.blob()), a = document.createElement('a');
-    a.href = url; a.download = format === 'csv' ? `visionbrain_${S.lastJobId || 'live'}.csv` : `visionbrain_${S.lastJobId || 'live'}_coco_rfdetr.zip`; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 10000); log(`Exported ${format.toUpperCase()} dataset.`, 'h');
+    saveBlob(await r.blob(), format === 'csv' ? `visionbrain_${S.lastJobId || 'live'}.csv` : `visionbrain_${S.lastJobId || 'live'}_coco_rfdetr.zip`);
+    log(`Exported ${format.toUpperCase()} dataset.`, 'h');
   } catch (e) { log(`Export failed: ${e.message}`, 'e'); }
+}
+async function downloadDiagnostics() {
+  try { const r = await authFetch('/api/v2/diagnostics?format=zip'); if (!r.ok) throw new Error(`HTTP ${r.status}`); saveBlob(await r.blob(), 'visionbrain-diagnostics.zip'); log('Diagnostics ZIP downloaded.', 'h'); }
+  catch (e) { log(`Diagnostics export failed: ${e.message}`, 'e'); }
 }
 function exportLiveDetections(fmt) { LIVE.lastDets.length ? exportDataset(fmt, LIVE.lastDets) : log('No live detections to export.', 'w'); }
 function renderRunsStrip() {
@@ -712,6 +718,7 @@ function tracePoly(r, q16, poly) {
   return null;
 }
 function drawDetections(r) {
+  if (LIVE.sourceFilter !== '*' && LIVE.lastDetSource !== LIVE.sourceFilter) return;
   const LY = LIVE.layers; ctx.font = '600 11px ui-monospace,SFMono-Regular,Menlo,monospace'; ctx.textBaseline = 'middle';
   for (let i = 0, lim = Math.min(LIVE.lastDets.length, 32); i < lim; i++) {
     const d = LIVE.lastDets[i], col = detColor(d), held = (d.stale_ms || 0) > 1000 || d.track_state === 'predicted' || d.track_state === 'held';
@@ -768,6 +775,10 @@ function makeHelloPayload() {
   const tok = LIVE.mode === 'hub' ? g('live-hub-token').value.trim() : ''; if (tok) msg.token = tok;
   return msg;
 }
+function registerLiveSource(sid) { const id = String(sid || '').trim(); if (!id || LIVE.sources.includes(id)) return; LIVE.sources.push(id); const sel = g('live-source-filter'); if (sel) { const o = mk('option', '', id); o.value = id; sel.appendChild(o); } }
+function resetLiveSources() { LIVE.sources = []; LIVE.detsBySource = {}; LIVE.latestAnyDets = null; LIVE.lastDetSource = ''; LIVE.sourceFilter = '*'; const sel = g('live-source-filter'); if (!sel) return; const o = mk('option', '', 'All sources'); o.value = '*'; sel.replaceChildren(o); sel.value = '*'; }
+function paintLiveDetSummary(dets, inferMs, sid) { renderLiveDetFeed(); const n = dets.length, ms = inferMs != null ? ` · ${Math.round(inferMs)}ms` : '', tag = sid && LIVE.sourceFilter !== '*' ? ` [${sid}]` : ''; setChip('chip-ai', n ? 'ok' : '', n ? `AI ${n} · ${dets[0].label}${tag}${ms}` : `AI 0${tag}${ms}`); scheduleDraw(); }
+function liveSourceFilterChange() { LIVE.sourceFilter = (g('live-source-filter') && g('live-source-filter').value) || '*'; const e = LIVE.sourceFilter === '*' ? LIVE.latestAnyDets : LIVE.detsBySource[LIVE.sourceFilter]; LIVE.lastDets = e ? e.items : []; LIVE.lastDetsAt = e ? e.at : 0; LIVE.lastDetSource = e ? e.source_id : LIVE.sourceFilter; paintLiveDetSummary(LIVE.lastDets, e ? e.infer_ms : null, LIVE.sourceFilter === '*' ? '' : LIVE.sourceFilter); }
 function wireSocket(ws) {
   ws.onopen = () => {
     LIVE.connected = true; LIVE.connectedAt = Date.now();
@@ -784,10 +795,13 @@ function wireSocket(ws) {
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
     switch (msg.type) {
       case 'detections': {
-        LIVE.lastDets = msg.detections || msg.items || []; LIVE.lastDetsAt = Date.now();
-        if (msg.engines) adoptEngines(msg.engines); renderLiveDetFeed();
-        const n = LIVE.lastDets.length, ms = msg.infer_ms != null ? ` · ${Math.round(msg.infer_ms)}ms` : '';
-        setChip('chip-ai', n ? 'ok' : '', n ? `AI ${n} · ${LIVE.lastDets[0].label}${ms}` : `AI 0${ms}`); scheduleDraw(); break;
+        const items = msg.detections || msg.items || [], sid = String(msg.source_id || '').trim(), now = Date.now();
+        if (sid) { registerLiveSource(sid); LIVE.detsBySource[sid] = { items, at: now, source_id: sid, infer_ms: msg.infer_ms }; }
+        LIVE.latestAnyDets = { items, at: now, source_id: sid, infer_ms: msg.infer_ms };
+        if (msg.engines) adoptEngines(msg.engines);
+        if (LIVE.sourceFilter !== '*' && sid !== LIVE.sourceFilter) break;
+        LIVE.lastDets = items; LIVE.lastDetsAt = now; LIVE.lastDetSource = sid;
+        paintLiveDetSummary(items, msg.infer_ms, sid); break;
       }
       case 'adaptive_status': renderAdaptiveStatus(msg); break;
       case 'brain_status': setChip('chip-brain', msg.available ? 'ok' : 'err', msg.available ? 'BRAIN READY' : `BRAIN DOWN${msg.detail ? ' · ' + msg.detail : ''}`); break;
@@ -797,12 +811,14 @@ function wireSocket(ws) {
       case 'status':
         if (msg.engines) adoptEngines(msg.engines);
         if (typeof msg.vlm === 'string' && msg.vlm) { LIVE.vlm = msg.vlm; g('live-vlm').value = msg.vlm; txt('vlm-chip', `vlm: ${msg.vlm}`); }
+        [msg.source_id, msg.active_source_id, ...(Array.isArray(msg.source_slots) ? msg.source_slots.map(s => s && s.source_id) : [])].forEach(registerLiveSource);
         if ((msg.note || '').includes('attached as viewer')) liveSetRunning(true);
         if (msg.note) liveStatus(msg.note); break;
       case 'error': liveAskEnd(); liveStatus('✗ ' + (msg.error || msg.note || msg.message || 'error')); break;
       case 'engine_stopped': liveSetRunning(false); LIVE.lastFrameAt = null; liveStallShow(false); liveStageNote('engine stopped — press ▶ start'); break;
       case 'event': {
         const ev = msg.event || msg;
+        if (ev.source_id) registerLiveSource(ev.source_id);
         const detail = ev.detail || (ev.data && ev.data.message) || '';
         liveEventFeed(ev, detail);
         if (ev.kind === 'adaptive_alert' || LIVE.mode === 'hub') {
@@ -821,7 +837,7 @@ function wireSocket(ws) {
     setChip('chip-link', LIVE.manualClose ? '' : 'err', LIVE.manualClose ? 'LINK OFF' : 'LINK FAIL');
     liveStatus('disconnected'); liveSetRunning(false);
     if (LIVE.ask) { liveAskEnd(); liveOut('connection closed while waiting — no answer will arrive.'); }
-    LIVE.lastDets = []; LIVE.lastDetsAt = 0; LIVE.connectedAt = LIVE.startingAt = LIVE.lastFrameAt = null;
+    LIVE.lastDets = []; LIVE.lastDetsAt = 0; resetLiveSources(); LIVE.connectedAt = LIVE.startingAt = LIVE.lastFrameAt = null;
     liveStallShow(false); LIVE.stats = { firstId: null, lastId: null, recv: 0, stamps: [] };
     txt('live-stats', 'disconnected'); liveStageNote('no feed — not connected');
     if (LIVE.mode === 'hub' && !LIVE.manualClose) LIVE.reconnectTimer = setTimeout(() => { if (LIVE.mode === 'hub' && !LIVE.connected && !LIVE.manualClose) liveConnect(); }, 3000);
@@ -845,7 +861,7 @@ function liveEngineConnect() {
 function liveSetMode(m) {
   if (LIVE.mode === m) return;
   LIVE.manualClose = true; if (LIVE.reconnectTimer) { clearTimeout(LIVE.reconnectTimer); LIVE.reconnectTimer = null; }
-  closeWs(); LIVE.connected = false; LIVE.pendingStart = null; liveSetRunning(false); LIVE.mode = m;
+  closeWs(); LIVE.connected = false; LIVE.pendingStart = null; liveSetRunning(false); resetLiveSources(); LIVE.mode = m;
   const local = m === 'local';
   g('live-mode-hub').classList.toggle('active', !local); g('live-mode-local').classList.toggle('active', local);
   vis('live-hub-row', local ? 'none' : 'flex'); vis('live-local-panel', local ? 'flex' : 'none'); vis('live-zones-fold', local ? 'block' : 'none');
@@ -1067,7 +1083,24 @@ function feedEntry(text, href) {
 }
 function liveEventFeed(ev, detail) { const d = detail != null ? detail : (ev.detail || (ev.data && ev.data.message) || ''); feedEntry(`⚑ ${ev.kind || 'event'}${ev.zone ? ' · ' + ev.zone : ''}${d ? ' — ' + d : ''}`, null); }
 function liveCaptureFeed(clip) { feedEntry(clip.kind || 'clip', clip.url || null); }
-function liveSnapshot() { const a = document.createElement('a'); a.href = canvas.toDataURL('image/png'); a.download = `visionbrain-snap-${Date.now()}.png`; a.click(); log('Snapshot PNG saved.', 'h'); }
+const PRIVACY_BLUR_RE = /(?:^|[\s_-])(person|face|license[\s_-]+plate|plate|head)(?:$|[\s_-])/i;
+function buildSnapshotCanvas() {
+  const blurOn = !!(g('export-privacy-blur') && g('export-privacy-blur').checked);
+  const targets = blurOn ? LIVE.lastDets.filter(d => d && PRIVACY_BLUR_RE.test(String(d.label || '').trim()) && Array.isArray(d.box) && d.box.length >= 4) : [];
+  if (!targets.length) return canvas;
+  const off = document.createElement('canvas'); off.width = canvas.width || 1; off.height = canvas.height || 1;
+  const oc = off.getContext('2d'), r = contentRect(), s = LIVE.dpr || 1; oc.drawImage(canvas, 0, 0);
+  for (const d of targets) {
+    const b = d.box, x = Math.max(0, Math.floor((r.x + Math.min(b[0], b[2]) * r.w) * s)), y = Math.max(0, Math.floor((r.y + Math.min(b[1], b[3]) * r.h) * s));
+    const w = Math.min(off.width, Math.ceil((r.x + Math.max(b[0], b[2]) * r.w) * s)) - x, h = Math.min(off.height, Math.ceil((r.y + Math.max(b[1], b[3]) * r.h) * s)) - y;
+    if (w < 2 || h < 2) continue;
+    const px = document.createElement('canvas'); px.width = Math.max(1, Math.min(w, Math.round(w / 10) || 1)); px.height = Math.max(1, Math.min(h, Math.round(h / 10) || 1));
+    px.getContext('2d').drawImage(off, x, y, w, h, 0, 0, px.width, px.height);
+    oc.save(); oc.beginPath(); oc.rect(x, y, w, h); oc.clip(); oc.imageSmoothingEnabled = false; oc.filter = 'blur(10px)'; oc.drawImage(px, 0, 0, px.width, px.height, x, y, w, h); oc.restore();
+  }
+  return off;
+}
+function liveSnapshot() { const out = buildSnapshotCanvas(), a = document.createElement('a'); a.href = out.toDataURL('image/png'); a.download = `visionbrain-snap-${Date.now()}.png`; a.click(); log(out !== canvas ? 'Privacy-blurred snapshot PNG saved.' : 'Snapshot PNG saved.', 'h'); }
 const REC = { mr: null, chunks: [], tick: null, start: 0 };
 function liveRecToggle() {
   if (REC.mr) { REC.mr.stop(); return; }

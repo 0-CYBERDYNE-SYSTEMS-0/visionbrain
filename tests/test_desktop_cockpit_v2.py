@@ -111,6 +111,178 @@ class TestDesktopCockpitV2HTML:
         finally:
             tmp_js.unlink(missing_ok=True)
 
+    def test_f03_cockpit_controls_loc_and_zero_external_urls(self, html: str):
+        """WHY: F03 adds privacy blur, diagnostics download, and multi-source filtering
+        while preserving the single-file <1,250 LOC zero-CDN cockpit budget."""
+        loc = len(html.splitlines())
+        assert loc < 1250, f"expected index.html < 1250 LOC, got {loc}"
+        assert re.findall(r"https?://[^\s'\"<>]+", html) == []
+        for elem_id in ("export-privacy-blur", "btn-export-diagnostics", "live-source-filter"):
+            assert f'id="{elem_id}"' in html, f"missing F03 control id={elem_id}"
+        assert "/api/v2/diagnostics?format=zip" in html
+        assert "privacy_blur" in html
+        assert "buildSnapshotCanvas" in html
+
+    def test_f03_js_source_filter_privacy_snapshot_and_diagnostics_in_node(self, html: str):
+        """WHY: Verifies LIVE Hub multi-camera source filtering, privacy-blurred PNG
+        snapshot isolation, privacy_blur dataset export flag, and header-authed
+        diagnostics ZIP download directly in Node."""
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not installed")
+        m = re.search(r"<script>(.*)</script>", html, re.S)
+        assert m is not None
+        script_src = m.group(1)
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+const createdCanvases = [];
+const clipRects = [];
+const fetchCalls = [];
+const clickedAnchors = [];
+
+function makeCtx(tag) {
+  return {
+    filter: 'none', imageSmoothingEnabled: true,
+    setTransform() {}, fillRect() {}, drawImage() {}, save() {}, restore() {},
+    measureText() { return { width: 10 }; }, fillText() {}, strokeRect() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {},
+    setLineDash() {},
+    rect(x, y, w, h) { this._lastRect = [x, y, w, h]; },
+    clip() { if (this._lastRect) clipRects.push(this._lastRect); },
+  };
+}
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  const elCtx = makeCtx(tag);
+  const el = {
+    id, tagName: tag.toUpperCase(), value: '', checked: false, textContent: '', style: {}, children: [],
+    dataset: {}, disabled: false, clientWidth: 1000, clientHeight: 500, width: 1000, height: 500,
+    className: '', href: '', download: '',
+    classList: {
+      toggle(c, f) { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+      add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); }
+    },
+    focus() {},
+    click() { if (this.tagName === 'A') clickedAnchors.push({ href: this.href, download: this.download }); },
+    append(...ns) { this.children.push(...ns); },
+    appendChild(n) { this.children.push(n); return n; },
+    insertBefore(n, ref) { this.children.unshift(n); return n; },
+    removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); },
+    replaceChildren(...ns) { this.children = [...ns]; },
+    addEventListener() {},
+    getContext() { return elCtx; },
+    toDataURL() { return 'data:image/png;base64,FAKE'; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1000, height: 500 }; },
+    get firstChild() { return this.children[0] || null; },
+    get lastChild() { return this.children[this.children.length - 1] || null; },
+  };
+  if (tag.toLowerCase() === 'canvas') createdCanvases.push(el);
+  return el;
+}
+
+const els = {};
+const getEl = (id) => {
+  if (!els[id]) {
+    els[id] = makeEl(id, id === 'live-canvas' ? 'canvas' : id === 'live-source-filter' ? 'select' : 'div');
+    if (id === 'live-source-filter') {
+      const opt = makeEl('', 'option'); opt.value = '*'; opt.textContent = 'All sources';
+      els[id].children.push(opt); els[id].value = '*';
+    }
+  }
+  return els[id];
+};
+const ctx = {
+  console, Math, Date, JSON, Array, Object, Set, Number, String, Boolean, RegExp, Error, Promise,
+  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  requestAnimationFrame: () => 1, Uint8Array, DataView, Blob: class {}, FormData: class {}, URLSearchParams,
+  URL: { createObjectURL: () => 'blob:mock-1', revokeObjectURL() {} },
+  WebSocket: { OPEN: 1 },
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    return { ok: true, status: 200, blob: async () => ({ size: 16 }), json: async () => ({}) };
+  },
+  localStorage: { getItem: (k) => (k === 'vb.token' ? 'tok-secret-123' : null), setItem() {}, removeItem() {} },
+  location: { hostname: '127.0.0.1', protocol: 'http:', host: '127.0.0.1:7860', search: '' },
+  document: {
+    body: makeEl('body', 'body'),
+    getElementById: getEl,
+    createElement: (tag) => makeEl('', tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    createDocumentFragment: () => makeEl('frag'),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  },
+  window: { devicePixelRatio: 1, addEventListener() {} },
+};
+vm.createContext(ctx);
+vm.runInContext(script_src + '\n;this.__t = { LIVE, S, wireSocket, liveSourceFilterChange, buildSnapshotCanvas, liveSnapshot, exportDataset, downloadDiagnostics };', ctx);
+const T = ctx.__t;
+
+const mockWs = { readyState: 1, send() {} };
+T.LIVE.ws = mockWs; T.LIVE.connected = true; T.LIVE.mode = 'hub';
+T.LIVE.cssW = 1000; T.LIVE.cssH = 500; T.LIVE.frameW = 1000; T.LIVE.frameH = 500; T.LIVE.dpr = 1;
+T.wireSocket(mockWs);
+
+// 1. Source filter auto-populates from detections & status and filters per camera
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-1', infer_ms: 12, items: [{ label: 'person', score: 0.9, box: [0.1, 0.2, 0.3, 0.6] }, { label: 'pallet', score: 0.85, box: [0.6, 0.5, 0.9, 0.9] }] }) });
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 15, items: [{ label: 'forklift', score: 0.8, box: [0.2, 0.2, 0.5, 0.5] }] }) });
+mockWs.onmessage({ data: JSON.stringify({ type: 'status', source_slots: [{ source_id: 'cam-3' }, { source_id: 'cam-1' }] }) });
+
+const opts = getEl('live-source-filter').children.map(o => o.value);
+assert.deepStrictEqual(opts, ['*', 'cam-1', 'cam-2', 'cam-3']);
+
+// Pin to cam-1 -> immediately shows cam-1 detections, ignores incoming cam-2 updates
+getEl('live-source-filter').value = 'cam-1';
+T.liveSourceFilterChange();
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 10, items: [{ label: 'truck', score: 0.95, box: [0.1, 0.1, 0.4, 0.4] }] }) });
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
+
+// 2. Privacy blur offscreen snapshot: unchecked -> live canvas; checked -> blurs ONLY person (not pallet)
+getEl('export-privacy-blur').checked = false;
+assert.strictEqual(T.buildSnapshotCanvas(), getEl('live-canvas'));
+
+getEl('export-privacy-blur').checked = true;
+clipRects.length = 0;
+const off = T.buildSnapshotCanvas();
+assert.notStrictEqual(off, getEl('live-canvas'));
+assert.strictEqual(clipRects.length, 1);
+assert.deepStrictEqual(clipRects[0], [100, 100, 200, 200]);
+
+// Switching back to All sources restores latest cam-2 truck
+getEl('live-source-filter').value = '*';
+T.liveSourceFilterChange();
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['truck']);
+
+// 3. Export dataset passes privacy_blur:true AND downloadDiagnostics uses header auth without token in URL
+(async () => {
+  T.S.lastJobId = 'job123';
+  await T.exportDataset('coco_zip');
+  const expCall = fetchCalls.find(c => c.url === '/api/v2/export/dataset');
+  assert.ok(expCall);
+  assert.strictEqual(JSON.parse(expCall.opts.body).privacy_blur, true);
+
+  await T.downloadDiagnostics();
+  const diagCall = fetchCalls.find(c => c.url === '/api/v2/diagnostics?format=zip');
+  assert.ok(diagCall);
+  assert.strictEqual(diagCall.opts.headers['X-Auth-Token'], 'tok-secret-123');
+  assert.strictEqual(diagCall.url.includes('tok-secret-123'), false);
+  assert.ok(clickedAnchors.some(a => a.download === 'visionbrain-diagnostics.zip'));
+  console.log('F03_JS_BEHAVIORAL_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(f"const script_src = {json.dumps(script_src)};\n" + harness)
+            tmp_js = Path(fh.name)
+        try:
+            proc = subprocess.run([node, str(tmp_js)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"F03 Node behavioral test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+            assert "F03_JS_BEHAVIORAL_OK" in proc.stdout
+        finally:
+            tmp_js.unlink(missing_ok=True)
+
     def test_adaptive_protocol_pinned_exclude_and_intent_reset(self, html: str):
         send_fn = html.split("function sendAdaptive", 1)[1].split("function adaptiveExcludeTarget", 1)[0]
         assert "payload.pinned_exclude = LIVE.adaptive.excluded" in send_fn
@@ -291,6 +463,178 @@ console.log('JS_BEHAVIORAL_OK');
             proc = subprocess.run([node, str(tmp_js)], capture_output=True, text=True)
             assert proc.returncode == 0, f"Node behavioral test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
             assert "JS_BEHAVIORAL_OK" in proc.stdout
+        finally:
+            tmp_js.unlink(missing_ok=True)
+
+    def test_f03_cockpit_controls_loc_and_zero_external_urls(self, html: str):
+        """WHY: F03 adds privacy blur, diagnostics download, and multi-source filtering
+        while preserving the single-file <1,250 LOC zero-CDN cockpit budget."""
+        loc = len(html.splitlines())
+        assert loc < 1250, f"expected index.html < 1250 LOC, got {loc}"
+        assert re.findall(r"https?://[^\s'\"<>]+", html) == []
+        for elem_id in ("export-privacy-blur", "btn-export-diagnostics", "live-source-filter"):
+            assert f'id="{elem_id}"' in html, f"missing F03 control id={elem_id}"
+        assert "/api/v2/diagnostics?format=zip" in html
+        assert "privacy_blur" in html
+        assert "buildSnapshotCanvas" in html
+
+    def test_f03_js_source_filter_privacy_snapshot_and_diagnostics_in_node(self, html: str):
+        """WHY: Verifies LIVE Hub multi-camera source filtering, privacy-blurred PNG
+        snapshot isolation, privacy_blur dataset export flag, and header-authed
+        diagnostics ZIP download directly in Node."""
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("node not installed")
+        m = re.search(r"<script>(.*)</script>", html, re.S)
+        assert m is not None
+        script_src = m.group(1)
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+const createdCanvases = [];
+const clipRects = [];
+const fetchCalls = [];
+const clickedAnchors = [];
+
+function makeCtx(tag) {
+  return {
+    filter: 'none', imageSmoothingEnabled: true,
+    setTransform() {}, fillRect() {}, drawImage() {}, save() {}, restore() {},
+    measureText() { return { width: 10 }; }, fillText() {}, strokeRect() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {},
+    setLineDash() {},
+    rect(x, y, w, h) { this._lastRect = [x, y, w, h]; },
+    clip() { if (this._lastRect) clipRects.push(this._lastRect); },
+  };
+}
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  const elCtx = makeCtx(tag);
+  const el = {
+    id, tagName: tag.toUpperCase(), value: '', checked: false, textContent: '', style: {}, children: [],
+    dataset: {}, disabled: false, clientWidth: 1000, clientHeight: 500, width: 1000, height: 500,
+    className: '', href: '', download: '',
+    classList: {
+      toggle(c, f) { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+      add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); }
+    },
+    focus() {},
+    click() { if (this.tagName === 'A') clickedAnchors.push({ href: this.href, download: this.download }); },
+    append(...ns) { this.children.push(...ns); },
+    appendChild(n) { this.children.push(n); return n; },
+    insertBefore(n, ref) { this.children.unshift(n); return n; },
+    removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); },
+    replaceChildren(...ns) { this.children = [...ns]; },
+    addEventListener() {},
+    getContext() { return elCtx; },
+    toDataURL() { return 'data:image/png;base64,FAKE'; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1000, height: 500 }; },
+    get firstChild() { return this.children[0] || null; },
+    get lastChild() { return this.children[this.children.length - 1] || null; },
+  };
+  if (tag.toLowerCase() === 'canvas') createdCanvases.push(el);
+  return el;
+}
+
+const els = {};
+const getEl = (id) => {
+  if (!els[id]) {
+    els[id] = makeEl(id, id === 'live-canvas' ? 'canvas' : id === 'live-source-filter' ? 'select' : 'div');
+    if (id === 'live-source-filter') {
+      const opt = makeEl('', 'option'); opt.value = '*'; opt.textContent = 'All sources';
+      els[id].children.push(opt); els[id].value = '*';
+    }
+  }
+  return els[id];
+};
+const ctx = {
+  console, Math, Date, JSON, Array, Object, Set, Number, String, Boolean, RegExp, Error, Promise,
+  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  requestAnimationFrame: () => 1, Uint8Array, DataView, Blob: class {}, FormData: class {}, URLSearchParams,
+  URL: { createObjectURL: () => 'blob:mock-1', revokeObjectURL() {} },
+  WebSocket: { OPEN: 1 },
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url, opts });
+    return { ok: true, status: 200, blob: async () => ({ size: 16 }), json: async () => ({}) };
+  },
+  localStorage: { getItem: (k) => (k === 'vb.token' ? 'tok-secret-123' : null), setItem() {}, removeItem() {} },
+  location: { hostname: '127.0.0.1', protocol: 'http:', host: '127.0.0.1:7860', search: '' },
+  document: {
+    body: makeEl('body', 'body'),
+    getElementById: getEl,
+    createElement: (tag) => makeEl('', tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    createDocumentFragment: () => makeEl('frag'),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  },
+  window: { devicePixelRatio: 1, addEventListener() {} },
+};
+vm.createContext(ctx);
+vm.runInContext(script_src + '\n;this.__t = { LIVE, S, wireSocket, liveSourceFilterChange, buildSnapshotCanvas, liveSnapshot, exportDataset, downloadDiagnostics };', ctx);
+const T = ctx.__t;
+
+const mockWs = { readyState: 1, send() {} };
+T.LIVE.ws = mockWs; T.LIVE.connected = true; T.LIVE.mode = 'hub';
+T.LIVE.cssW = 1000; T.LIVE.cssH = 500; T.LIVE.frameW = 1000; T.LIVE.frameH = 500; T.LIVE.dpr = 1;
+T.wireSocket(mockWs);
+
+// 1. Source filter auto-populates from detections & status and filters per camera
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-1', infer_ms: 12, items: [{ label: 'person', score: 0.9, box: [0.1, 0.2, 0.3, 0.6] }, { label: 'pallet', score: 0.85, box: [0.6, 0.5, 0.9, 0.9] }] }) });
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 15, items: [{ label: 'forklift', score: 0.8, box: [0.2, 0.2, 0.5, 0.5] }] }) });
+mockWs.onmessage({ data: JSON.stringify({ type: 'status', source_slots: [{ source_id: 'cam-3' }, { source_id: 'cam-1' }] }) });
+
+const opts = getEl('live-source-filter').children.map(o => o.value);
+assert.deepStrictEqual(opts, ['*', 'cam-1', 'cam-2', 'cam-3']);
+
+// Pin to cam-1 -> immediately shows cam-1 detections, ignores incoming cam-2 updates
+getEl('live-source-filter').value = 'cam-1';
+T.liveSourceFilterChange();
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 10, items: [{ label: 'truck', score: 0.95, box: [0.1, 0.1, 0.4, 0.4] }] }) });
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
+
+// 2. Privacy blur offscreen snapshot: unchecked -> live canvas; checked -> blurs ONLY person (not pallet)
+getEl('export-privacy-blur').checked = false;
+assert.strictEqual(T.buildSnapshotCanvas(), getEl('live-canvas'));
+
+getEl('export-privacy-blur').checked = true;
+clipRects.length = 0;
+const off = T.buildSnapshotCanvas();
+assert.notStrictEqual(off, getEl('live-canvas'));
+assert.strictEqual(clipRects.length, 1);
+assert.deepStrictEqual(clipRects[0], [100, 100, 200, 200]);
+
+// Switching back to All sources restores latest cam-2 truck
+getEl('live-source-filter').value = '*';
+T.liveSourceFilterChange();
+assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['truck']);
+
+// 3. Export dataset passes privacy_blur:true AND downloadDiagnostics uses header auth without token in URL
+(async () => {
+  T.S.lastJobId = 'job123';
+  await T.exportDataset('coco_zip');
+  const expCall = fetchCalls.find(c => c.url === '/api/v2/export/dataset');
+  assert.ok(expCall);
+  assert.strictEqual(JSON.parse(expCall.opts.body).privacy_blur, true);
+
+  await T.downloadDiagnostics();
+  const diagCall = fetchCalls.find(c => c.url === '/api/v2/diagnostics?format=zip');
+  assert.ok(diagCall);
+  assert.strictEqual(diagCall.opts.headers['X-Auth-Token'], 'tok-secret-123');
+  assert.strictEqual(diagCall.url.includes('tok-secret-123'), false);
+  assert.ok(clickedAnchors.some(a => a.download === 'visionbrain-diagnostics.zip'));
+  console.log('F03_JS_BEHAVIORAL_OK');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+            fh.write(f"const script_src = {json.dumps(script_src)};\n" + harness)
+            tmp_js = Path(fh.name)
+        try:
+            proc = subprocess.run([node, str(tmp_js)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"F03 Node behavioral test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+            assert "F03_JS_BEHAVIORAL_OK" in proc.stdout
         finally:
             tmp_js.unlink(missing_ok=True)
 
@@ -578,3 +922,283 @@ class TestDatasetExportV2:
                 "/api/v2/export/dataset?token=topsecret",
                 json={"items": [], "format": "csv"},
             ).status_code == 200
+
+
+class TestPrivacyBlurAndDiagnosticsV2:
+    """WHY: Commercial deployments require opt-in privacy redaction on exported
+    media (persons/faces/plates blurred strictly inside target boxes) and a
+    token-protected, strictly redacted support diagnostics bundle."""
+
+    @staticmethod
+    def _striped_png_bytes(width: int = 200, height: int = 200) -> bytes:
+        import numpy as np
+        from PIL import Image
+
+        arr = np.zeros((height, width, 3), dtype=np.uint8)
+        # High-frequency alternating bright/dark vertical stripes across the entire frame
+        # so any blur inside an ROI produces a large, unmistakable pixel delta.
+        for x in range(width):
+            if (x // 2) % 2 == 0:
+                arr[:, x] = (240, 30, 40)
+            else:
+                arr[:, x] = (20, 230, 220)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        return buf.getvalue()
+
+    def test_apply_privacy_blur_modifies_target_box_and_preserves_outside_pixels(self):
+        """WHY: Privacy blur must strongly degrade identifying detail inside matching
+        boxes while leaving pixels outside (and non-matching classes like pallet)
+        bit-identical so downstream defect/asset analysis stays uncorrupted."""
+        import numpy as np
+        from PIL import Image
+
+        from visionbrain.web_app import apply_privacy_blur
+
+        src_bytes = self._striped_png_bytes(200, 200)
+        src_arr = np.array(Image.open(io.BytesIO(src_bytes)))
+
+        # Normalized person box [0.1, 0.1, 0.45, 0.45] -> pixels [20:90, 20:90]
+        # Non-matching pallet box [0.55, 0.55, 0.9, 0.9] -> pixels [110:180, 110:180]
+        # Word-boundary traps ("template", "overhead") must NOT match "plate" or "head"!
+        items = [
+            {"label": "person", "box": [0.1, 0.1, 0.45, 0.45]},
+            {"label": "pallet", "box": [0.55, 0.55, 0.9, 0.9]},
+            {"label": "template", "box": [0.55, 0.1, 0.85, 0.4]},
+            {"label": "overhead", "box": [0.1, 0.55, 0.4, 0.85]},
+        ]
+        out_bytes = apply_privacy_blur(src_bytes, items)
+        out_arr = np.array(Image.open(io.BytesIO(out_bytes)))
+        assert out_arr.shape == src_arr.shape
+
+        # Inside person box [20:90, 20:90]: stripes are heavily blurred -> large pixel diff
+        inside_diff = np.abs(out_arr[20:90, 20:90].astype(np.int16) - src_arr[20:90, 20:90].astype(np.int16))
+        assert float(inside_diff.mean()) > 30.0, f"expected strong blur inside person box, got mean diff {inside_diff.mean():.2f}"
+        # Variance inside the blurred interior drops sharply relative to original stripes
+        assert float(out_arr[25:85, 25:85].std()) < float(src_arr[25:85, 25:85].std()) * 0.5
+
+        # EVERY pixel outside [20:90, 20:90] must remain 100% bit-identical (lossless PNG)
+        mask = np.ones((200, 200), dtype=bool)
+        mask[20:90, 20:90] = False
+        assert np.array_equal(out_arr[mask], src_arr[mask]), "pixels outside target blur box were modified!"
+
+        # Non-matching classes only -> exact byte-for-byte identity (zero re-encode)
+        untouched = apply_privacy_blur(src_bytes, [{"label": "pallet", "box": [0.1, 0.1, 0.5, 0.5]}])
+        assert untouched == src_bytes
+
+        # Pixel coordinates (>1) + token match ("license_plate") + bounds clamping
+        px_out = apply_privacy_blur(
+            src_bytes,
+            [{"label": "license_plate", "bbox_xyxy": [-10, 120, 80, 250]}],
+        )
+        px_arr = np.array(Image.open(io.BytesIO(px_out)))
+        assert float(np.abs(px_arr[120:200, 0:80].astype(np.int16) - src_arr[120:200, 0:80].astype(np.int16)).mean()) > 30.0
+        px_mask = np.ones((200, 200), dtype=bool)
+        px_mask[120:200, 0:80] = False
+        assert np.array_equal(px_arr[px_mask], src_arr[px_mask])
+
+    def test_export_dataset_privacy_blur_manifest_and_image_redaction(self, monkeypatch, tmp_path):
+        """WHY: When exporting a COCO ZIP with privacy_blur=True, the manifest must
+        record the redaction metadata and any associated still image on disk must
+        blur sensitive detections even when class/confidence filters omit them from
+        the exported training annotations."""
+        import numpy as np
+        from PIL import Image
+
+        from visionbrain import web_app
+
+        monkeypatch.delenv("VB_TOKEN", raising=False)
+        still_path = tmp_path / "still_frame.png"
+        src_bytes = self._striped_png_bytes(200, 200)
+        still_path.write_bytes(src_bytes)
+        src_arr = np.array(Image.open(io.BytesIO(src_bytes)))
+
+        det_doc = {
+            "resolution": "200x200",
+            "fps": 30.0,
+            "processed_frames": 1,
+            "frames": [
+                {
+                    "frame_index": 0,
+                    "timestamp": 0.0,
+                    "detections": [
+                        {"label": "roof_damage", "score": 0.91, "track_id": 1, "bbox_xyxy": [110, 110, 180, 180]},
+                        # Lower-conf person excluded from exported annotations by min_conf/classes,
+                        # yet MUST still be privacy-blurred on the exported image!
+                        {"label": "person", "score": 0.35, "track_id": 2, "bbox_xyxy": [20, 20, 90, 90]},
+                    ],
+                }
+            ],
+        }
+        det_file = tmp_path / "exp_blur_detections.json"
+        det_file.write_text(json.dumps(det_doc))
+
+        jid = "blurjob01"
+        web_app._jobs[jid] = {
+            "id": jid, "kind": "analyze", "status": "done",
+            "results": {"json": str(det_file), "image": str(still_path)},
+            "output": [], "error": None,
+        }
+        try:
+            with TestClient(web_app.app) as client:
+                # Invalid parameter types rejected cleanly
+                assert client.post(
+                    "/api/v2/export/dataset",
+                    json={"job_id": jid, "format": "coco_zip", "privacy_blur": "yes"},
+                ).status_code == 400
+                assert client.post(
+                    "/api/v2/export/dataset",
+                    json={"job_id": jid, "format": "coco_zip", "privacy_blur": True, "blur_labels": "person"},
+                ).status_code == 400
+
+                # Export with privacy_blur=True + class/conf filter excluding person
+                r = client.post(
+                    "/api/v2/export/dataset",
+                    json={
+                        "job_id": jid,
+                        "format": "coco_zip",
+                        "min_conf": 0.5,
+                        "classes": ["roof_damage"],
+                        "privacy_blur": True,
+                    },
+                )
+                assert r.status_code == 200
+                with zipfile.ZipFile(io.BytesIO(r.content), "r") as zf:
+                    assert zf.testzip() is None
+                    names = set(zf.namelist())
+                    assert "frame_000000.png" in names
+                    manifest = json.loads(zf.read("dataset_manifest.json"))
+                    coco = json.loads(zf.read("_annotations.coco.json"))
+                    exported_img = zf.read("frame_000000.png")
+
+                assert manifest["privacy_blur"] is True
+                assert "person" in manifest["blur_labels"]
+                assert "face" in manifest["blur_labels"]
+                assert manifest["embedded_images"] == ["frame_000000.png"]
+                assert coco["images"][0]["file_name"] == "frame_000000.png"
+                assert len(coco["annotations"]) == 1
+
+                exp_arr = np.array(Image.open(io.BytesIO(exported_img)))
+                # Person box blurred even though filtered out of annotations
+                assert float(np.abs(exp_arr[20:90, 20:90].astype(np.int16) - src_arr[20:90, 20:90].astype(np.int16)).mean()) > 30.0
+                # Roof damage region and all other outside pixels untouched
+                outside = np.ones((200, 200), dtype=bool)
+                outside[20:90, 20:90] = False
+                assert np.array_equal(exp_arr[outside], src_arr[outside])
+
+                # Export with privacy_blur=False keeps embedded image bit-identical
+                r_raw = client.post(
+                    "/api/v2/export/dataset",
+                    json={"job_id": jid, "format": "coco_zip", "privacy_blur": False},
+                )
+                assert r_raw.status_code == 200
+                with zipfile.ZipFile(io.BytesIO(r_raw.content), "r") as zf:
+                    raw_manifest = json.loads(zf.read("dataset_manifest.json"))
+                    assert raw_manifest["privacy_blur"] is False
+                    assert raw_manifest["blur_labels"] == []
+                    assert zf.read("frame_000000.png") == src_bytes
+        finally:
+            web_app._jobs.pop(jid, None)
+
+    def test_v2_diagnostics_json_and_zip_auth_and_redaction(self, monkeypatch, tmp_path):
+        """WHY: GET /api/v2/diagnostics must require VB_TOKEN when enabled, emit a
+        valid JSON/ZIP bundle with queue/disk/VLM/RF-DETR health, never import mlx,
+        and guarantee zero secret or raw upload/image leakage."""
+        import sys
+        import visionbrain.gemma_inference as gi
+        from visionbrain import web_app
+
+        secret_vb_token = "vb-top-secret-token-998877"
+        secret_api_key = "sk-live-vlm-api-secret-665544"
+        secret_url_pw = "UrlP@ssWord443322"
+        secret_query_key = "QuerySecret112233"
+        secret_job_bearer = "JobLogBearer778899"
+
+        monkeypatch.setenv("VB_TOKEN", secret_vb_token)
+        monkeypatch.setattr(web_app, "UPLOADS", tmp_path)
+        (tmp_path / "private_aerial_upload.jpg").write_bytes(b"\xff\xd8\xff\xe0SENSITIVE_RAW_IMAGE_BYTES")
+
+        # Custom VLM settings with embedded URL password, query api_key, and saved api_key
+        monkeypatch.setattr(
+            gi,
+            "load_vlm_settings",
+            lambda: {
+                "base_url": f"https://ops:{secret_url_pw}@vlm.example.internal:8443/v1?api_key={secret_query_key}",
+                "model": "qwen2.5-vl",
+                "api_key": secret_api_key,
+            },
+        )
+        monkeypatch.setattr(gi, "custom_backend_configured", lambda: True)
+        monkeypatch.setattr(gi, "available_backend", lambda: "custom")
+
+        jid = "diagjob01"
+        web_app._jobs[jid] = {
+            "id": jid, "kind": "agent", "status": "done",
+            "results": {}, "output": [f"Authorization: Bearer {secret_job_bearer}"], "error": None,
+        }
+        try:
+            with TestClient(web_app.app) as client:
+                # 1. Auth enforcement: 401 without token or with wrong token
+                assert client.get("/api/v2/diagnostics").status_code == 401
+                assert client.get("/api/v2/diagnostics?format=zip").status_code == 401
+                assert client.get("/api/v2/diagnostics", headers={"X-Auth-Token": "wrong"}).status_code == 401
+
+                # Invalid format -> 400
+                assert client.get(
+                    "/api/v2/diagnostics?format=xml",
+                    headers={"X-Auth-Token": secret_vb_token},
+                ).status_code == 400
+
+                # 2. JSON diagnostics with X-Auth-Token
+                r_json = client.get(
+                    "/api/v2/diagnostics",
+                    headers={"X-Auth-Token": secret_vb_token},
+                )
+                assert r_json.status_code == 200
+                body = r_json.json()
+                assert body["schema_version"] == "1.0"
+                assert body["timestamp_utc"].endswith("Z")
+                assert body["python_version"]
+                assert body["platform"]
+                assert body["uptime_s"] >= 0.0
+                assert body["auth_enabled"] is True
+                assert body["disk_free_mb"] > 0.0
+                assert body["queue"]["total_jobs"] >= 1
+                assert isinstance(body["queue"]["active"], int)
+                assert isinstance(body["queue"]["queued"], int)
+                assert body["vlm_backend"]["backend"] == "custom"
+                assert body["vlm_backend"]["has_key"] is True
+                assert body["vlm_backend"]["base_url"] == "https://***:***@vlm.example.internal:8443/v1?api_key=***"
+                assert body["rfdetr_compat"]["zero_agpl"] is True
+                assert "rfdetr-small" in body["rfdetr_compat"]["apache2_variants"]
+
+                # 3. ZIP diagnostics with query token
+                r_zip = client.get(f"/api/v2/diagnostics?format=zip&token={secret_vb_token}")
+                assert r_zip.status_code == 200
+                assert r_zip.headers["content-type"] == "application/zip"
+                assert r_zip.headers["content-disposition"] == 'attachment; filename="visionbrain-diagnostics.zip"'
+                with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+                    assert zf.testzip() is None
+                    assert set(zf.namelist()) == {"diagnostics.json", "README.txt"}
+                    diag_raw = zf.read("diagnostics.json")
+                    readme_raw = zf.read("README.txt")
+
+            assert b"\xff\xd8" not in diag_raw
+            assert b"\xff\xd8" not in readme_raw
+            all_text = "\n".join([r_json.text, diag_raw.decode("utf-8"), readme_raw.decode("utf-8")])
+            for forbidden in (
+                secret_vb_token,
+                secret_api_key,
+                secret_url_pw,
+                secret_query_key,
+                secret_job_bearer,
+                "private_aerial_upload.jpg",
+                "SENSITIVE_RAW_IMAGE_BYTES",
+            ):
+                assert forbidden not in all_text, f"secret or upload leaked in diagnostics: {forbidden!r}"
+
+            # Diagnostics never imports mlx / mlx_vlm
+            assert "mlx" not in sys.modules
+            assert "mlx_vlm" not in sys.modules
+        finally:
+            web_app._jobs.pop(jid, None)
