@@ -10,11 +10,12 @@ Used by the --fast flag on analyze and by the fastscan CLI command.
 from __future__ import annotations
 
 import cv2
+import inspect
 import numpy as np
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from PIL import Image
 
@@ -141,31 +142,18 @@ def score_frames(
     max_frames: int = 60,
     resolution: int = 360,
     min_relevance: float = 0.2,
+    dedup_threshold: float = 0.0,
+    detect_fn: Optional[Callable[..., Any]] = None,
 ) -> FrameScores:
-    """Score video frames by relevance to a query using Falcon Perception.
+    """Score video frames by relevance to a query using Falcon Perception or an injected detector.
 
     Extracts frames at uniform intervals (default: every 5s, max 60 frames).
     When the candidate count exceeds ``max_frames``, an evenly spaced subset
-    spanning the full video duration is scored. Runs Falcon detect at low
-    resolution (default 360p), scores each frame by detection count and query
-    match, clusters high-scoring frames into temporal regions, and returns a
-    quick natural-language answer.
-
-    Args:
-        video_path: Path to the video file.
-        query: Natural-language query, e.g. "vehicles near the gate".
-        sample_every_n_seconds: Sample one frame every N seconds (default 5).
-        max_frames: Maximum number of frames to score (default 60).
-        resolution: Resolution to run Falcon at (default 360 — lower = faster).
-        min_relevance: Minimum relevance score to count as a region (default 0.2).
-
-    Returns:
-        FrameScores with quick answer, temporal regions, per-frame scores,
-        the sampled coverage span, and a count of frames that failed to score.
+    spanning the full video duration is scored. Downscales BGR frames with
+    ``cv2.resize(..., INTER_AREA)`` before color conversion, optionally skips
+    near-duplicate static frames when ``dedup_threshold > 0``, and scores each
+    frame using ``detect_fn`` (defaulting to Falcon Perception).
     """
-    from .loader import falcon_perception_record
-    from .fp_inference import detect
-
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {video_path}")
@@ -176,12 +164,28 @@ def score_frames(
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    rec = falcon_perception_record()
-    if not rec.can_load:
-        raise RuntimeError(
-            f"Falcon Perception not ready ({rec.note}). "
-            "Cannot run fast-path scan."
-        )
+    if detect_fn is None:
+        from .loader import falcon_perception_record
+        from .fp_inference import detect as _falcon_detect
+
+        rec = falcon_perception_record()
+        if not rec.can_load:
+            cap.release()
+            raise RuntimeError(
+                f"Falcon Perception not ready ({rec.note}). "
+                "Cannot run fast-path scan."
+            )
+        active_detect = _falcon_detect
+        accepts_max_tokens = True
+    else:
+        active_detect = detect_fn
+        try:
+            params = inspect.signature(active_detect).parameters
+            accepts_max_tokens = "max_new_tokens" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_max_tokens = False
 
     # Determine which frame indices to sample (evenly spread over the video)
     candidate_indices = _select_sample_indices(
@@ -198,6 +202,9 @@ def score_frames(
     t_start = time.perf_counter()
     scored_frames: list[FrameScore] = []
     query_terms = set(query.lower().split())
+    prev_thumb: Optional[np.ndarray] = None
+    last_good: Optional[FrameScore] = None
+    dedup_thresh = max(0.0, float(dedup_threshold))
 
     for frame_idx in candidate_indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -205,27 +212,49 @@ def score_frames(
         if not ret:
             continue
 
-        # Convert to PIL at low resolution for Falcon
-        frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        pil_small = Image.fromarray(frame_rgb)
+        fh, fw = frame_bgr.shape[:2]
+        src_w = W if W > 0 else fw
+        src_h = H if H > 0 else fh
+        scale = resolution / max(src_w, src_h, 1)
+        new_w = max(1, int(src_w * scale))
+        new_h = max(1, int(src_h * scale))
 
-        # Scale down to target resolution (preserving aspect ratio)
-        scale = resolution / max(W, H)
-        new_w = int(W * scale)
-        new_h = int(H * scale)
-        pil_small = pil_small.resize((new_w, new_h), Image.LANCZOS)
-
+        # Downscale BGR first (eliminates full-res 4K BGR->RGB + PIL LANCZOS).
+        small_bgr = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
         timestamp = frame_idx / fps if fps > 0 else 0
 
-        # Run Falcon detection
+        cur_thumb: Optional[np.ndarray] = None
+        if dedup_thresh > 0.0:
+            thumb_bgr = cv2.resize(small_bgr, (64, 36), interpolation=cv2.INTER_LINEAR)
+            cur_thumb = cv2.cvtColor(thumb_bgr, cv2.COLOR_BGR2GRAY)
+            if prev_thumb is not None and last_good is not None:
+                delta = float(cv2.absdiff(cur_thumb, prev_thumb).mean()) / 255.0
+                if delta < dedup_thresh:
+                    scored_frames.append(
+                        FrameScore(
+                            frame_index=frame_idx,
+                            timestamp=timestamp,
+                            relevance_score=last_good.relevance_score,
+                            detection_count=last_good.detection_count,
+                            top_label=last_good.top_label,
+                            has_query_match=last_good.has_query_match,
+                            failed=False,
+                        )
+                    )
+                    continue
+
+        pil_small = Image.fromarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
+
+        # Run detector
         try:
-            results, stats = detect(
-                pil_small,
-                query,
-                max_new_tokens=100,  # Low token budget for speed
+            raw_out = (
+                active_detect(pil_small, query, max_new_tokens=100)
+                if accepts_max_tokens
+                else active_detect(pil_small, query)
             )
+            results = raw_out[0] if isinstance(raw_out, tuple) else raw_out
         except Exception:
-            # If Falcon fails on a frame, record it as failed so failures are
+            # If inference fails on a frame, record it as failed so failures are
             # never silently indistinguishable from "nothing there"
             scored_frames.append(
                 FrameScore(
@@ -240,34 +269,40 @@ def score_frames(
             )
             continue
 
+        if cur_thumb is not None:
+            prev_thumb = cur_thumb
+
         # Score the frame
         detection_count = len(results)
-        top_label = results[0].label if results else ""
+        first = results[0] if results else None
+        if first is None:
+            top_label = ""
+        elif isinstance(first, dict):
+            top_label = str(first.get("label", ""))
+        else:
+            top_label = str(getattr(first, "label", ""))
 
         # Compute relevance: weighted combination of detection count and label match
-        # Higher detection count = more relevant
         norm_dets = min(detection_count / 5.0, 1.0)  # normalize to 5 det = max
 
-        # Check if Falcon's returned labels match query terms
         label_match = 0.0
         if top_label:
             label_terms = set(top_label.lower().split())
             overlap = query_terms & label_terms
             label_match = len(overlap) / max(len(query_terms), 1)
 
-        relevance = norm_dets * 0.7 + label_match * 0.3
-        relevance = min(relevance, 1.0)
+        relevance = min(norm_dets * 0.7 + label_match * 0.3, 1.0)
 
-        scored_frames.append(
-            FrameScore(
-                frame_index=frame_idx,
-                timestamp=timestamp,
-                relevance_score=relevance,
-                detection_count=detection_count,
-                top_label=top_label,
-                has_query_match=relevance >= min_relevance,
-            )
+        fs = FrameScore(
+            frame_index=frame_idx,
+            timestamp=timestamp,
+            relevance_score=relevance,
+            detection_count=detection_count,
+            top_label=top_label,
+            has_query_match=relevance >= min_relevance,
         )
+        scored_frames.append(fs)
+        last_good = fs
 
     cap.release()
 
