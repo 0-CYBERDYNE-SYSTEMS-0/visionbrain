@@ -803,6 +803,9 @@ def _extract_blur_box(item: dict[str, Any], img_w: int, img_h: int) -> Optional[
             return None
         coords.append(fv)
     bx1, by1, bx2, by2 = coords
+    # Reject inverted or zero-area degenerate boxes without swapping or expanding them.
+    if bx2 <= bx1 or by2 <= by1:
+        return None
     # Normalized 0..1 coordinates (or slightly-overshooting fractional normalized 'box');
     # otherwise treat as pixel coordinates and clamp to image bounds.
     is_norm = max(img_w, img_h) > 1 and (
@@ -816,22 +819,23 @@ def _extract_blur_box(item: dict[str, Any], img_w: int, img_h: int) -> Optional[
     if is_norm:
         bx1, bx2 = bx1 * img_w, bx2 * img_w
         by1, by2 = by1 * img_h, by2 * img_h
-    x1, x2 = sorted((bx1, bx2))
-    y1, y2 = sorted((by1, by2))
-    ix1 = max(0, min(img_w, int(math.floor(x1))))
-    iy1 = max(0, min(img_h, int(math.floor(y1))))
-    ix2 = max(0, min(img_w, int(math.ceil(x2))))
-    iy2 = max(0, min(img_h, int(math.ceil(y2))))
+    ix1 = max(0, min(img_w, int(math.floor(bx1))))
+    iy1 = max(0, min(img_h, int(math.floor(by1))))
+    ix2 = max(0, min(img_w, int(math.ceil(bx2))))
+    iy2 = max(0, min(img_h, int(math.ceil(by2))))
     if ix2 <= ix1 or iy2 <= iy1:
         return None
     return (ix1, iy1, ix2, iy2)
+
+
+_BLUR_SAFE_MODES: frozenset[str] = frozenset({"RGB", "RGBA", "L", "LA", "CMYK"})
 
 
 def apply_privacy_blur(
     image_bytes: bytes,
     items: list[dict[str, Any]],
     *,
-    blur_labels: Sequence[str] = DEFAULT_PRIVACY_BLUR_LABELS,
+    blur_labels: Optional[Sequence[str]] = DEFAULT_PRIVACY_BLUR_LABELS,
 ) -> bytes:
     """Blur pixels strictly inside boxes matching ``blur_labels`` (pure PIL, zero AGPL).
 
@@ -845,7 +849,18 @@ def apply_privacy_blur(
 
     if not image_bytes:
         raise ValueError("image_bytes must not be empty")
-    normalized_targets = tuple(t for t in (_normalize_blur_label(x) for x in blur_labels) if t)
+    if blur_labels is None:
+        effective_labels: Sequence[str] = DEFAULT_PRIVACY_BLUR_LABELS
+    elif isinstance(blur_labels, (str, bytes, bytearray)):
+        raise TypeError("blur_labels must be a sequence of strings, not a bare string/bytes")
+    else:
+        try:
+            effective_labels = list(blur_labels)
+        except TypeError as exc:
+            raise TypeError("blur_labels must be a sequence of strings") from exc
+        if not all(isinstance(x, str) for x in effective_labels):
+            raise TypeError("all elements of blur_labels must be strings")
+    normalized_targets = tuple(t for t in (_normalize_blur_label(x) for x in effective_labels) if t)
     if not items or not normalized_targets:
         return bytes(image_bytes)
 
@@ -865,8 +880,25 @@ def apply_privacy_blur(
             return bytes(image_bytes)
         img = opened.copy()
 
-    if img.mode in ("P", "1"):
-        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    if img.mode not in _BLUR_SAFE_MODES:
+        if img.mode in ("P", "1"):
+            img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+        elif img.mode.startswith("I;16"):
+            import numpy as np
+
+            img = Image.fromarray((np.asarray(img, dtype=np.uint16) >> 8).astype(np.uint8), mode="L")
+        elif img.mode in ("I", "F"):
+            import numpy as np
+
+            arr = np.asarray(img, dtype=np.float32)
+            hi = float(np.nanmax(arr)) if arr.size else 0.0
+            lo = float(np.nanmin(arr)) if arr.size else 0.0
+            if hi > 255.0 or lo < 0.0:
+                span = hi - lo
+                arr = ((arr - lo) / span * 255.0) if span > 0.0 else np.zeros_like(arr)
+            img = Image.fromarray(np.clip(np.nan_to_num(arr), 0.0, 255.0).astype(np.uint8), mode="L")
+        else:
+            img = img.convert("RGBA" if ("A" in img.mode or "a" in img.mode) else "RGB")
     if orig_fmt in ("JPG", "JPEG") and img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
 
@@ -1158,6 +1190,45 @@ def _build_coco_zip_export(
     return out.getvalue()
 
 
+def _resolve_contained_export_image(raw_img_ref: str, *, det_path: Optional[Path] = None) -> Optional[Path]:
+    """Resolve *raw_img_ref* strictly inside RESULTS or det_path's parent, rejecting symlinks & oversized files."""
+    cand = Path(raw_img_ref)
+    if ".." in cand.parts:
+        raise HTTPException(400, "Export image path must not contain parent traversal")
+    if cand.is_symlink():
+        raise HTTPException(400, "Export image path must not be a symlink")
+    try:
+        resolved = cand.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    allowed_roots = [RESULTS.resolve()]
+    if det_path is not None:
+        allowed_roots.append(det_path.resolve().parent)
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise HTTPException(400, "Export image path outside allowed results directory")
+    # Reject symlinks on any component below the allowed root (never rejecting OS-level
+    # ancestor symlinks such as macOS /var -> /private/var).
+    raw_roots = [RESULTS] + ([det_path.parent] if det_path is not None else [])
+    for raw_root in raw_roots:
+        for base in (raw_root, raw_root.resolve()):
+            if cand.is_relative_to(base):
+                cur = base
+                for part in cand.relative_to(base).parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise HTTPException(400, "Export image path must not traverse symlinks")
+                break
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        raise HTTPException(400, "Unable to stat export image") from exc
+    if size > _MAX_EXPORT_IMAGE_BYTES:
+        raise HTTPException(400, "Export image exceeds maximum allowed size")
+    return resolved
+
+
 @app.post("/api/v2/export/dataset")
 async def export_dataset_v2(request: Request) -> Response:
     try:
@@ -1205,10 +1276,8 @@ async def export_dataset_v2(request: Request) -> Response:
         det_path = _result_path(job_id, "json")
         job_rec = _jobs.get(job_id) or {}
         raw_img_ref = (job_rec.get("results") or {}).get("image")
-        if isinstance(raw_img_ref, str) and raw_img_ref:
-            cand = Path(raw_img_ref)
-            if cand.is_file():
-                job_image_path = cand
+        if fmt == "coco_zip" and isinstance(raw_img_ref, str) and raw_img_ref:
+            job_image_path = _resolve_contained_export_image(raw_img_ref, det_path=det_path)
         try:
             raw = await asyncio.to_thread(det_path.read_text)
             payload = json.loads(raw)
@@ -1230,9 +1299,21 @@ async def export_dataset_v2(request: Request) -> Response:
         raw_b64 = body.get("image_b64")
         if not isinstance(raw_b64, str) or not raw_b64.strip():
             raise HTTPException(400, "image_b64 must be a non-empty base64 string")
+        max_b64_compact = (_MAX_EXPORT_IMAGE_BYTES * 4 // 3) + 4
+        max_b64_raw = (_MAX_EXPORT_IMAGE_BYTES * 4 // 3) + 65536
+        if len(raw_b64) > max_b64_raw + 128:
+            raise HTTPException(400, "image_b64 exceeds allowed size")
         cleaned_b64 = raw_b64.split(",", 1)[1] if raw_b64.startswith("data:") and "," in raw_b64 else raw_b64
+        if len(cleaned_b64) > max_b64_raw:
+            raise HTTPException(400, "image_b64 exceeds allowed size")
+        compact = "".join(cleaned_b64.split())
+        if not compact or len(compact) > max_b64_compact:
+            raise HTTPException(400, "image_b64 exceeds allowed size")
         try:
-            inline_image_bytes = base64.b64decode("".join(cleaned_b64.split()), validate=True)
+            if len(compact) > 65536:
+                inline_image_bytes = await asyncio.to_thread(base64.b64decode, compact, validate=True)
+            else:
+                inline_image_bytes = base64.b64decode(compact, validate=True)
         except Exception as exc:
             raise HTTPException(400, "Invalid base64 image_b64") from exc
         if not inline_image_bytes or len(inline_image_bytes) > _MAX_EXPORT_IMAGE_BYTES:
@@ -1251,7 +1332,11 @@ async def export_dataset_v2(request: Request) -> Response:
 
     def _prepare_embedded_images() -> dict[int, tuple[str, bytes, int, int]]:
         raw_bytes: Optional[bytes] = inline_image_bytes
-        if raw_bytes is None and job_image_path is not None and job_image_path.is_file():
+        if raw_bytes is None and job_image_path is not None:
+            if job_image_path.is_symlink() or not job_image_path.is_file():
+                raise ValueError("export image path unavailable")
+            if job_image_path.stat().st_size > _MAX_EXPORT_IMAGE_BYTES:
+                raise ValueError("export image exceeds allowed size")
             raw_bytes = job_image_path.read_bytes()
         if not raw_bytes:
             return {}

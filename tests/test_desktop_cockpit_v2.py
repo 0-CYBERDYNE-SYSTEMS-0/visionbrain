@@ -111,178 +111,6 @@ class TestDesktopCockpitV2HTML:
         finally:
             tmp_js.unlink(missing_ok=True)
 
-    def test_f03_cockpit_controls_loc_and_zero_external_urls(self, html: str):
-        """WHY: F03 adds privacy blur, diagnostics download, and multi-source filtering
-        while preserving the single-file <1,250 LOC zero-CDN cockpit budget."""
-        loc = len(html.splitlines())
-        assert loc < 1250, f"expected index.html < 1250 LOC, got {loc}"
-        assert re.findall(r"https?://[^\s'\"<>]+", html) == []
-        for elem_id in ("export-privacy-blur", "btn-export-diagnostics", "live-source-filter"):
-            assert f'id="{elem_id}"' in html, f"missing F03 control id={elem_id}"
-        assert "/api/v2/diagnostics?format=zip" in html
-        assert "privacy_blur" in html
-        assert "buildSnapshotCanvas" in html
-
-    def test_f03_js_source_filter_privacy_snapshot_and_diagnostics_in_node(self, html: str):
-        """WHY: Verifies LIVE Hub multi-camera source filtering, privacy-blurred PNG
-        snapshot isolation, privacy_blur dataset export flag, and header-authed
-        diagnostics ZIP download directly in Node."""
-        node = shutil.which("node")
-        if not node:
-            pytest.skip("node not installed")
-        m = re.search(r"<script>(.*)</script>", html, re.S)
-        assert m is not None
-        script_src = m.group(1)
-        harness = r"""
-const assert = require('assert');
-const vm = require('vm');
-
-const createdCanvases = [];
-const clipRects = [];
-const fetchCalls = [];
-const clickedAnchors = [];
-
-function makeCtx(tag) {
-  return {
-    filter: 'none', imageSmoothingEnabled: true,
-    setTransform() {}, fillRect() {}, drawImage() {}, save() {}, restore() {},
-    measureText() { return { width: 10 }; }, fillText() {}, strokeRect() {},
-    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {},
-    setLineDash() {},
-    rect(x, y, w, h) { this._lastRect = [x, y, w, h]; },
-    clip() { if (this._lastRect) clipRects.push(this._lastRect); },
-  };
-}
-function makeEl(id, tag = 'div') {
-  const classes = new Set();
-  const elCtx = makeCtx(tag);
-  const el = {
-    id, tagName: tag.toUpperCase(), value: '', checked: false, textContent: '', style: {}, children: [],
-    dataset: {}, disabled: false, clientWidth: 1000, clientHeight: 500, width: 1000, height: 500,
-    className: '', href: '', download: '',
-    classList: {
-      toggle(c, f) { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
-      add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); }
-    },
-    focus() {},
-    click() { if (this.tagName === 'A') clickedAnchors.push({ href: this.href, download: this.download }); },
-    append(...ns) { this.children.push(...ns); },
-    appendChild(n) { this.children.push(n); return n; },
-    insertBefore(n, ref) { this.children.unshift(n); return n; },
-    removeChild(n) { const i = this.children.indexOf(n); if (i >= 0) this.children.splice(i, 1); },
-    replaceChildren(...ns) { this.children = [...ns]; },
-    addEventListener() {},
-    getContext() { return elCtx; },
-    toDataURL() { return 'data:image/png;base64,FAKE'; },
-    getBoundingClientRect() { return { left: 0, top: 0, width: 1000, height: 500 }; },
-    get firstChild() { return this.children[0] || null; },
-    get lastChild() { return this.children[this.children.length - 1] || null; },
-  };
-  if (tag.toLowerCase() === 'canvas') createdCanvases.push(el);
-  return el;
-}
-
-const els = {};
-const getEl = (id) => {
-  if (!els[id]) {
-    els[id] = makeEl(id, id === 'live-canvas' ? 'canvas' : id === 'live-source-filter' ? 'select' : 'div');
-    if (id === 'live-source-filter') {
-      const opt = makeEl('', 'option'); opt.value = '*'; opt.textContent = 'All sources';
-      els[id].children.push(opt); els[id].value = '*';
-    }
-  }
-  return els[id];
-};
-const ctx = {
-  console, Math, Date, JSON, Array, Object, Set, Number, String, Boolean, RegExp, Error, Promise,
-  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
-  requestAnimationFrame: () => 1, Uint8Array, DataView, Blob: class {}, FormData: class {}, URLSearchParams,
-  URL: { createObjectURL: () => 'blob:mock-1', revokeObjectURL() {} },
-  WebSocket: { OPEN: 1 },
-  fetch: async (url, opts) => {
-    fetchCalls.push({ url, opts });
-    return { ok: true, status: 200, blob: async () => ({ size: 16 }), json: async () => ({}) };
-  },
-  localStorage: { getItem: (k) => (k === 'vb.token' ? 'tok-secret-123' : null), setItem() {}, removeItem() {} },
-  location: { hostname: '127.0.0.1', protocol: 'http:', host: '127.0.0.1:7860', search: '' },
-  document: {
-    body: makeEl('body', 'body'),
-    getElementById: getEl,
-    createElement: (tag) => makeEl('', tag),
-    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
-    createDocumentFragment: () => makeEl('frag'),
-    querySelectorAll: () => [],
-    addEventListener() {},
-  },
-  window: { devicePixelRatio: 1, addEventListener() {} },
-};
-vm.createContext(ctx);
-vm.runInContext(script_src + '\n;this.__t = { LIVE, S, wireSocket, liveSourceFilterChange, buildSnapshotCanvas, liveSnapshot, exportDataset, downloadDiagnostics };', ctx);
-const T = ctx.__t;
-
-const mockWs = { readyState: 1, send() {} };
-T.LIVE.ws = mockWs; T.LIVE.connected = true; T.LIVE.mode = 'hub';
-T.LIVE.cssW = 1000; T.LIVE.cssH = 500; T.LIVE.frameW = 1000; T.LIVE.frameH = 500; T.LIVE.dpr = 1;
-T.wireSocket(mockWs);
-
-// 1. Source filter auto-populates from detections & status and filters per camera
-mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-1', infer_ms: 12, items: [{ label: 'person', score: 0.9, box: [0.1, 0.2, 0.3, 0.6] }, { label: 'pallet', score: 0.85, box: [0.6, 0.5, 0.9, 0.9] }] }) });
-mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 15, items: [{ label: 'forklift', score: 0.8, box: [0.2, 0.2, 0.5, 0.5] }] }) });
-mockWs.onmessage({ data: JSON.stringify({ type: 'status', source_slots: [{ source_id: 'cam-3' }, { source_id: 'cam-1' }] }) });
-
-const opts = getEl('live-source-filter').children.map(o => o.value);
-assert.deepStrictEqual(opts, ['*', 'cam-1', 'cam-2', 'cam-3']);
-
-// Pin to cam-1 -> immediately shows cam-1 detections, ignores incoming cam-2 updates
-getEl('live-source-filter').value = 'cam-1';
-T.liveSourceFilterChange();
-assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
-mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 10, items: [{ label: 'truck', score: 0.95, box: [0.1, 0.1, 0.4, 0.4] }] }) });
-assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
-
-// 2. Privacy blur offscreen snapshot: unchecked -> live canvas; checked -> blurs ONLY person (not pallet)
-getEl('export-privacy-blur').checked = false;
-assert.strictEqual(T.buildSnapshotCanvas(), getEl('live-canvas'));
-
-getEl('export-privacy-blur').checked = true;
-clipRects.length = 0;
-const off = T.buildSnapshotCanvas();
-assert.notStrictEqual(off, getEl('live-canvas'));
-assert.strictEqual(clipRects.length, 1);
-assert.deepStrictEqual(clipRects[0], [100, 100, 200, 200]);
-
-// Switching back to All sources restores latest cam-2 truck
-getEl('live-source-filter').value = '*';
-T.liveSourceFilterChange();
-assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['truck']);
-
-// 3. Export dataset passes privacy_blur:true AND downloadDiagnostics uses header auth without token in URL
-(async () => {
-  T.S.lastJobId = 'job123';
-  await T.exportDataset('coco_zip');
-  const expCall = fetchCalls.find(c => c.url === '/api/v2/export/dataset');
-  assert.ok(expCall);
-  assert.strictEqual(JSON.parse(expCall.opts.body).privacy_blur, true);
-
-  await T.downloadDiagnostics();
-  const diagCall = fetchCalls.find(c => c.url === '/api/v2/diagnostics?format=zip');
-  assert.ok(diagCall);
-  assert.strictEqual(diagCall.opts.headers['X-Auth-Token'], 'tok-secret-123');
-  assert.strictEqual(diagCall.url.includes('tok-secret-123'), false);
-  assert.ok(clickedAnchors.some(a => a.download === 'visionbrain-diagnostics.zip'));
-  console.log('F03_JS_BEHAVIORAL_OK');
-})().catch(err => { console.error(err); process.exit(1); });
-"""
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
-            fh.write(f"const script_src = {json.dumps(script_src)};\n" + harness)
-            tmp_js = Path(fh.name)
-        try:
-            proc = subprocess.run([node, str(tmp_js)], capture_output=True, text=True)
-            assert proc.returncode == 0, f"F03 Node behavioral test failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
-            assert "F03_JS_BEHAVIORAL_OK" in proc.stdout
-        finally:
-            tmp_js.unlink(missing_ok=True)
-
     def test_adaptive_protocol_pinned_exclude_and_intent_reset(self, html: str):
         send_fn = html.split("function sendAdaptive", 1)[1].split("function adaptiveExcludeTarget", 1)[0]
         assert "payload.pinned_exclude = LIVE.adaptive.excluded" in send_fn
@@ -580,13 +408,20 @@ T.LIVE.ws = mockWs; T.LIVE.connected = true; T.LIVE.mode = 'hub';
 T.LIVE.cssW = 1000; T.LIVE.cssH = 500; T.LIVE.frameW = 1000; T.LIVE.frameH = 500; T.LIVE.dpr = 1;
 T.wireSocket(mockWs);
 
-// 1. Source filter auto-populates from detections & status and filters per camera
+// 1. Source filter auto-populates from detections & status, rejects duplicate '*', and handles Object.prototype keys safely
+mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: '*', infer_ms: 9, items: [{ label: 'ignored_star', score: 0.9, box: [0.1, 0.1, 0.2, 0.2] }] }) });
 mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-1', infer_ms: 12, items: [{ label: 'person', score: 0.9, box: [0.1, 0.2, 0.3, 0.6] }, { label: 'pallet', score: 0.85, box: [0.6, 0.5, 0.9, 0.9] }] }) });
 mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 15, items: [{ label: 'forklift', score: 0.8, box: [0.2, 0.2, 0.5, 0.5] }] }) });
-mockWs.onmessage({ data: JSON.stringify({ type: 'status', source_slots: [{ source_id: 'cam-3' }, { source_id: 'cam-1' }] }) });
+mockWs.onmessage({ data: JSON.stringify({ type: 'status', source_slots: [{ source_id: 'cam-3' }, { source_id: 'cam-1' }, { source_id: '*' }, { source_id: 'toString' }] }) });
 
+assert.strictEqual(Object.getPrototypeOf(T.LIVE.detsBySource), null);
 const opts = getEl('live-source-filter').children.map(o => o.value);
-assert.deepStrictEqual(opts, ['*', 'cam-1', 'cam-2', 'cam-3']);
+assert.deepStrictEqual(opts, ['*', 'cam-1', 'cam-2', 'cam-3', 'toString']);
+
+// Selecting 'toString' before any detections arrive must yield empty [] (never Object.prototype.toString!)
+getEl('live-source-filter').value = 'toString';
+T.liveSourceFilterChange();
+assert.strictEqual(JSON.stringify(T.LIVE.lastDets), '[]');
 
 // Pin to cam-1 -> immediately shows cam-1 detections, ignores incoming cam-2 updates
 getEl('live-source-filter').value = 'cam-1';
@@ -595,7 +430,8 @@ assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
 mockWs.onmessage({ data: JSON.stringify({ type: 'detections', source_id: 'cam-2', infer_ms: 10, items: [{ label: 'truck', score: 0.95, box: [0.1, 0.1, 0.4, 0.4] }] }) });
 assert.deepStrictEqual(T.LIVE.lastDets.map(d => d.label), ['person', 'pallet']);
 
-// 2. Privacy blur offscreen snapshot: unchecked -> live canvas; checked -> blurs ONLY person (not pallet)
+// 2. Privacy blur offscreen snapshot: unchecked -> live canvas; checked -> blurs ONLY valid person box (skips pallet & NaN box!)
+T.LIVE.lastDets = [{ label: 'person', score: 0.9, box: [0.1, 0.2, 0.3, 0.6] }, { label: 'face', score: 0.8, box: [NaN, 0.2, 0.5, 0.6] }, { label: 'pallet', score: 0.85, box: [0.6, 0.5, 0.9, 0.9] }];
 getEl('export-privacy-blur').checked = false;
 assert.strictEqual(T.buildSnapshotCanvas(), getEl('live-canvas'));
 
@@ -1202,3 +1038,133 @@ class TestPrivacyBlurAndDiagnosticsV2:
             assert "mlx_vlm" not in sys.modules
         finally:
             web_app._jobs.pop(jid, None)
+
+    def test_apply_privacy_blur_edge_cases_16bit_degenerate_and_invalid_labels(self):
+        """WHY: Auto-review regression lock — apply_privacy_blur must handle 16-bit
+        grayscale PNGs (mode='I;16') without crashing GaussianBlur, ignore inverted or
+        zero-area degenerate boxes without swapping/expanding, treat blur_labels=None
+        as default labels, and reject bare str/bytes or non-string blur_labels."""
+        import numpy as np
+        from PIL import Image
+
+        from visionbrain.web_app import apply_privacy_blur
+
+        src_bytes = self._striped_png_bytes(120, 120)
+
+        # Bare str/bytes and non-string elements rejected cleanly with TypeError
+        with pytest.raises(TypeError):
+            apply_privacy_blur(src_bytes, [{"label": "person", "box": [0.1, 0.1, 0.5, 0.5]}], blur_labels="person")
+        with pytest.raises(TypeError):
+            apply_privacy_blur(src_bytes, [{"label": "person", "box": [0.1, 0.1, 0.5, 0.5]}], blur_labels=b"person")
+        with pytest.raises(TypeError):
+            apply_privacy_blur(src_bytes, [{"label": "person", "box": [0.1, 0.1, 0.5, 0.5]}], blur_labels=["person", 42])  # type: ignore[list-item]
+
+        # blur_labels=None falls back to defaults and blurs person
+        none_out = apply_privacy_blur(src_bytes, [{"label": "person", "box": [0.1, 0.1, 0.5, 0.5]}], blur_labels=None)
+        assert none_out != src_bytes
+
+        # Inverted and zero-area degenerate boxes must NOT be swapped or expanded
+        degenerate_items = [
+            {"label": "person", "box": [0.6, 0.2, 0.2, 0.8]},            # inverted x
+            {"label": "person", "box": [0.2, 0.8, 0.6, 0.2]},            # inverted y
+            {"label": "person", "bbox_xyxy": [10.5, 20.0, 10.5, 60.0]},  # zero-width
+            {"label": "person", "bbox_xyxy": [10.0, 20.5, 60.0, 20.5]},  # zero-height
+        ]
+        assert apply_privacy_blur(src_bytes, degenerate_items) == src_bytes
+
+        # 16-bit grayscale PNG ('I;16', e.g. thermal/depth imagery) converts & blurs cleanly
+        arr16 = np.zeros((100, 100), dtype=np.uint16)
+        for x in range(100):
+            arr16[:, x] = 65535 if (x // 2) % 2 == 0 else 0
+        buf16 = io.BytesIO()
+        Image.fromarray(arr16).save(buf16, format="PNG")
+        png16 = buf16.getvalue()
+        assert Image.open(io.BytesIO(png16)).mode == "I;16"
+
+        blurred16 = apply_privacy_blur(png16, [{"label": "person", "box": [0.2, 0.2, 0.8, 0.8]}])
+        out_im = Image.open(io.BytesIO(blurred16))
+        out_arr = np.asarray(out_im)
+        assert out_im.mode == "L"
+        assert float(out_arr[25:75, 25:75].std()) < 40.0
+        # Outside stripes remain sharp
+        assert float(out_arr[0:15, 0:100].std()) > 100.0
+
+    def test_export_dataset_rejects_symlink_traversal_and_oversized_job_image(self, monkeypatch, tmp_path):
+        """WHY: Auto-review security regression lock — job['results']['image'] must
+        be contained inside RESULTS or det_path's parent, must reject symlinks and
+        parent traversal ('..'), and must reject oversized files BEFORE read_bytes()."""
+        from visionbrain import web_app
+
+        monkeypatch.delenv("VB_TOKEN", raising=False)
+        job_dir = tmp_path / "job_results"
+        outside_dir = tmp_path / "outside"
+        job_dir.mkdir()
+        outside_dir.mkdir()
+
+        det_file = job_dir / "sec_detections.json"
+        det_file.write_text(json.dumps({"resolution": "100x100", "frames": []}))
+        outside_img = outside_dir / "secret.png"
+        outside_img.write_bytes(self._striped_png_bytes(64, 64))
+        good_img = job_dir / "still.png"
+        good_img.write_bytes(self._striped_png_bytes(64, 64))
+        sym_img = job_dir / "sym_still.png"
+        sym_img.symlink_to(outside_img)
+
+        jid = "secimg01"
+        try:
+            with TestClient(web_app.app) as client:
+                # 1. Symlink rejected with 400
+                web_app._jobs[jid] = {
+                    "id": jid, "kind": "analyze", "status": "done",
+                    "results": {"json": str(det_file), "image": str(sym_img)},
+                    "output": [], "error": None,
+                }
+                assert client.post("/api/v2/export/dataset", json={"job_id": jid, "format": "coco_zip"}).status_code == 400
+
+                # 2. Outside-directory path rejected with 400
+                web_app._jobs[jid]["results"]["image"] = str(outside_img)
+                assert client.post("/api/v2/export/dataset", json={"job_id": jid, "format": "coco_zip"}).status_code == 400
+
+                # 3. Parent traversal ('..') rejected with 400
+                web_app._jobs[jid]["results"]["image"] = str(job_dir / ".." / "outside" / "secret.png")
+                assert client.post("/api/v2/export/dataset", json={"job_id": jid, "format": "coco_zip"}).status_code == 400
+
+                # 4. Oversized file rejected BEFORE read_bytes()
+                web_app._jobs[jid]["results"]["image"] = str(good_img)
+                monkeypatch.setattr(web_app, "_MAX_EXPORT_IMAGE_BYTES", 32)
+                assert client.post("/api/v2/export/dataset", json={"job_id": jid, "format": "coco_zip"}).status_code == 400
+        finally:
+            web_app._jobs.pop(jid, None)
+
+    def test_export_dataset_rejects_oversized_image_b64_before_decode(self, monkeypatch):
+        """WHY: Auto-review DoS regression lock — oversized image_b64 must fail with
+        HTTP 400 BEFORE whitespace compaction or base64.b64decode() executes."""
+        import base64 as b64_mod
+
+        from visionbrain import web_app
+
+        monkeypatch.delenv("VB_TOKEN", raising=False)
+        monkeypatch.setattr(web_app, "_MAX_EXPORT_IMAGE_BYTES", 64)
+
+        decode_called = False
+        real_decode = b64_mod.b64decode
+
+        def _spy_decode(*args, **kwargs):
+            nonlocal decode_called
+            decode_called = True
+            return real_decode(*args, **kwargs)
+
+        monkeypatch.setattr(web_app.base64, "b64decode", _spy_decode)
+
+        with TestClient(web_app.app) as client:
+            # Exceeds raw pre-split limit -> rejected before decode
+            huge_raw = "A" * (65536 + 200)
+            r1 = client.post("/api/v2/export/dataset", json={"items": [], "format": "coco_zip", "image_b64": huge_raw})
+            assert r1.status_code == 400
+            assert decode_called is False
+
+            # Fits under raw limit yet exceeds compact limit -> still rejected before decode
+            oversized_compact = "A" * 120
+            r2 = client.post("/api/v2/export/dataset", json={"items": [], "format": "coco_zip", "image_b64": oversized_compact})
+            assert r2.status_code == 400
+            assert decode_called is False

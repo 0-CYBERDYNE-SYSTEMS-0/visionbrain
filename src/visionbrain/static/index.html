@@ -359,7 +359,7 @@ const LIVE = {
   adaptive: { enabled: false, intent: '', state: 'off', targets: [], excluded: [], reason: '', provider: '', latency_ms: null, alert: '' },
   layers: Object.assign({}, LAYERS_DEF, loadJson(LAYERS_KEY, {})),
   presets: Array.isArray(loadJson(PRESETS_KEY, null)) ? loadJson(PRESETS_KEY, PRESETS_DEF) : [...PRESETS_DEF],
-  presetIdx: -1, paused: false, pausedPrompts: '', lastDets: [], lastDetsAt: 0, lastDetSource: '', sourceFilter: '*', sources: [], detsBySource: {}, latestAnyDets: null,
+  presetIdx: -1, paused: false, pausedPrompts: '', lastDets: [], lastDetsAt: 0, lastDetSource: '', sourceFilter: '*', sources: [], detsBySource: Object.create(null), latestAnyDets: null,
   lastFrame: null, pendingJpegView: null, decodeInFlight: false, rafScheduled: false,
   frameW: 0, frameH: 0, cssW: 0, cssH: 0, dpr: 1, connectedAt: null, startingAt: null, lastFrameAt: null, ask: null,
   zones: [], targets: [], drawMode: 'off', rectStart: null, lineStart: null, pointerNow: null, zoneSeq: 0, targetSeq: 0,
@@ -775,10 +775,10 @@ function makeHelloPayload() {
   const tok = LIVE.mode === 'hub' ? g('live-hub-token').value.trim() : ''; if (tok) msg.token = tok;
   return msg;
 }
-function registerLiveSource(sid) { const id = String(sid || '').trim(); if (!id || LIVE.sources.includes(id)) return; LIVE.sources.push(id); const sel = g('live-source-filter'); if (sel) { const o = mk('option', '', id); o.value = id; sel.appendChild(o); } }
-function resetLiveSources() { LIVE.sources = []; LIVE.detsBySource = {}; LIVE.latestAnyDets = null; LIVE.lastDetSource = ''; LIVE.sourceFilter = '*'; const sel = g('live-source-filter'); if (!sel) return; const o = mk('option', '', 'All sources'); o.value = '*'; sel.replaceChildren(o); sel.value = '*'; }
+function registerLiveSource(sid) { const id = String(sid || '').trim(); if (!id || id === '*' || LIVE.sources.includes(id)) return; LIVE.sources.push(id); const sel = g('live-source-filter'); if (sel) { const o = mk('option', '', id); o.value = id; sel.appendChild(o); } }
+function resetLiveSources() { LIVE.sources = []; LIVE.detsBySource = Object.create(null); LIVE.latestAnyDets = null; LIVE.lastDetSource = ''; LIVE.sourceFilter = '*'; const sel = g('live-source-filter'); if (!sel) return; const o = mk('option', '', 'All sources'); o.value = '*'; sel.replaceChildren(o); sel.value = '*'; }
 function paintLiveDetSummary(dets, inferMs, sid) { renderLiveDetFeed(); const n = dets.length, ms = inferMs != null ? ` · ${Math.round(inferMs)}ms` : '', tag = sid && LIVE.sourceFilter !== '*' ? ` [${sid}]` : ''; setChip('chip-ai', n ? 'ok' : '', n ? `AI ${n} · ${dets[0].label}${tag}${ms}` : `AI 0${tag}${ms}`); scheduleDraw(); }
-function liveSourceFilterChange() { LIVE.sourceFilter = (g('live-source-filter') && g('live-source-filter').value) || '*'; const e = LIVE.sourceFilter === '*' ? LIVE.latestAnyDets : LIVE.detsBySource[LIVE.sourceFilter]; LIVE.lastDets = e ? e.items : []; LIVE.lastDetsAt = e ? e.at : 0; LIVE.lastDetSource = e ? e.source_id : LIVE.sourceFilter; paintLiveDetSummary(LIVE.lastDets, e ? e.infer_ms : null, LIVE.sourceFilter === '*' ? '' : LIVE.sourceFilter); }
+function liveSourceFilterChange() { LIVE.sourceFilter = (g('live-source-filter') && g('live-source-filter').value) || '*'; const e = LIVE.sourceFilter === '*' ? LIVE.latestAnyDets : (Object.prototype.hasOwnProperty.call(LIVE.detsBySource, LIVE.sourceFilter) ? LIVE.detsBySource[LIVE.sourceFilter] : null); LIVE.lastDets = e ? e.items : []; LIVE.lastDetsAt = e ? e.at : 0; LIVE.lastDetSource = e ? e.source_id : LIVE.sourceFilter; paintLiveDetSummary(LIVE.lastDets, e ? e.infer_ms : null, LIVE.sourceFilter === '*' ? '' : LIVE.sourceFilter); }
 function wireSocket(ws) {
   ws.onopen = () => {
     LIVE.connected = true; LIVE.connectedAt = Date.now();
@@ -796,7 +796,7 @@ function wireSocket(ws) {
     switch (msg.type) {
       case 'detections': {
         const items = msg.detections || msg.items || [], sid = String(msg.source_id || '').trim(), now = Date.now();
-        if (sid) { registerLiveSource(sid); LIVE.detsBySource[sid] = { items, at: now, source_id: sid, infer_ms: msg.infer_ms }; }
+        if (sid && sid !== '*') { registerLiveSource(sid); LIVE.detsBySource[sid] = { items, at: now, source_id: sid, infer_ms: msg.infer_ms }; }
         LIVE.latestAnyDets = { items, at: now, source_id: sid, infer_ms: msg.infer_ms };
         if (msg.engines) adoptEngines(msg.engines);
         if (LIVE.sourceFilter !== '*' && sid !== LIVE.sourceFilter) break;
@@ -1093,7 +1093,7 @@ function buildSnapshotCanvas() {
   for (const d of targets) {
     const b = d.box, x = Math.max(0, Math.floor((r.x + Math.min(b[0], b[2]) * r.w) * s)), y = Math.max(0, Math.floor((r.y + Math.min(b[1], b[3]) * r.h) * s));
     const w = Math.min(off.width, Math.ceil((r.x + Math.max(b[0], b[2]) * r.w) * s)) - x, h = Math.min(off.height, Math.ceil((r.y + Math.max(b[1], b[3]) * r.h) * s)) - y;
-    if (w < 2 || h < 2) continue;
+    if (!(x >= 0 && y >= 0 && w >= 2 && h >= 2)) continue;
     const px = document.createElement('canvas'); px.width = Math.max(1, Math.min(w, Math.round(w / 10) || 1)); px.height = Math.max(1, Math.min(h, Math.round(h / 10) || 1));
     px.getContext('2d').drawImage(off, x, y, w, h, 0, 0, px.width, px.height);
     oc.save(); oc.beginPath(); oc.rect(x, y, w, h); oc.clip(); oc.imageSmoothingEnabled = false; oc.filter = 'blur(10px)'; oc.drawImage(px, 0, 0, px.width, px.height, x, y, w, h); oc.restore();
