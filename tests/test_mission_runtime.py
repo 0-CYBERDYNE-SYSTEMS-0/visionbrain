@@ -708,7 +708,8 @@ def test_watch_lease_expiry_pauses_and_releases_only_that_lease(tmp_path, monkey
             await _resume(runtime, created["result"]["snapshot"], args={"source_binding": {"source_id": binding.source_id, "source_epoch": binding.source_epoch}})
             paused = await _wait_for(lambda: (store.get_mission(created["result"]["snapshot"]["mission_id"]) if store.get_mission(created["result"]["snapshot"]["mission_id"])["reason"] == "watch_lease_expired" else None))
             assert paused["state"] == "paused"
-            assert watch.released[-1] == ("lease-1", "watch_lease_expired")
+            # The database pause commits before the asynchronous lease release.
+            assert (await _wait_for(lambda: watch.released)) == [("lease-1", "watch_lease_expired")]
         finally:
             await runtime.close()
             store.close()
