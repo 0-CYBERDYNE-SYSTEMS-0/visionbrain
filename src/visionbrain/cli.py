@@ -284,7 +284,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     """
     import cv2
     import json
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
     from pathlib import Path
 
     from .loader import sam31_record, falcon_perception_record
@@ -316,11 +316,14 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     out_review_reel = getattr(args, "review_reel_output", None)
     include_video = getattr(args, "include_video", False)
     out_video = args.output if include_video else None
-    out_still_dir = str(video_path.parent / f"{stem}_stills/")
+    out_still_dir = getattr(args, "still_dir", None) or str(video_path.parent / f"{stem}_stills/")
 
     # ── Prompt routing — split query into SAM targets and semantic question ────
     routed = route(args.query)
-    if routed.segment_targets:
+    explicit_prompts = getattr(args, "prompts", None)
+    if explicit_prompts:
+        sam_targets = list(explicit_prompts)
+    elif routed.segment_targets:
         sam_targets = routed.segment_targets
     else:
         sam_targets = route_fallback(args.query)
@@ -379,12 +382,6 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             return
 
         print(f"\n  Continuing with full pipeline...")
-
-    print(f"\n=== VisionBrain Pipeline ===")
-    print(f"Video: {video_path}")
-    print(f"Query: {args.query}")
-    print(f"Remote Gemma: http://100.72.41.118:8080")
-    print()
 
     # ── Step 1: SAM 3.1 tracking ─────────────────────────────────────────────
     total_steps = 4 if getattr(args, "falcon_refine", False) else 3
@@ -450,6 +447,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             resolution=args.resolution,
             opacity=args.opacity,
             contour_thickness=2,
+            write_video=include_video,
             adaptive_motion=adaptive,
             motion_threshold=motion_threshold,
             propagate_frames=propagate_frames,
@@ -469,12 +467,13 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             resolution=args.resolution,
             opacity=args.opacity,
             contour_thickness=2,
+            write_video=include_video,
             adaptive_motion=adaptive,
             motion_threshold=motion_threshold,
             propagate_frames=propagate_frames,
             relevance_scores=relevance_scores if relevance_filter else None,
             relevance_threshold=getattr(args, "min_relevance", 0.2),
-    )
+        )
     print(f"  → {stats.processed_frames}/{stats.total_frames} frames processed")
     print(f"  → {stats.unique_objects} unique objects tracked")
     print(f"  → JSON detections: {out_json}")
@@ -530,48 +529,24 @@ def cmd_analyze(args: argparse.Namespace) -> None:
                     except Exception as exc:
                         print(f"    WARNING: SAM-vs-Falcon cross-check failed on frame {fi}: {exc}")
 
-                if getattr(args, "parallel_falcon", True):
-                    # ── Parallel Falcon via ThreadPoolExecutor ───────────────
-                    def _falcon_one(args_tuple):
-                        fi, ts, pil_frame, query_str = args_tuple
-                        results, st = detect(pil_frame, query_str, max_new_tokens=200)
-                        return fi, ts, results, st
-
-                    with ThreadPoolExecutor(max_workers=4) as executor:
-                        futures = {
-                            executor.submit(_falcon_one, (fi, ts, pf, args.query)): (fi, ts)
-                            for fi, ts, pf in key_frames
-                        }
-                        for future in as_completed(futures):
-                            fi, ts, fp_results, fp_stats = future.result()
-                            det_strs = [
-                                f"  [{i+1}] score={r.score:.2f} cx={r.cx:.2f} cy={r.cy:.2f} h={r.h:.2f} w={r.w:.2f}"
-                                for i, r in enumerate(fp_results[:10])
-                            ]
-                            falcon_summary_parts.append(
-                                f"Frame {fi} (t={ts:.2f}s) — Falcon '{args.query}' "
-                                f"({fp_stats.total_ms:.0f}ms, {len(fp_results)} results):\n"
-                                + ("\n".join(det_strs) if det_strs else "  [no detections]")
-                            )
-                            print(f"  Frame {fi} (t={ts:.1f}s): {len(fp_results)} Falcon detections — {fp_stats.total_ms:.0f}ms [parallel]")
-                            _crosscheck_frame(fi, fp_results)
-                    print()
-                else:
-                    # ── Sequential Falcon (fallback) ─────────────────────────
-                    for fi, ts, pil_frame in key_frames:
-                        fp_results, fp_stats = detect(pil_frame, args.query, max_new_tokens=200)
-                        det_strs = [
-                            f"  [{i+1}] score={r.score:.2f} cx={r.cx:.2f} cy={r.cy:.2f} h={r.h:.2f} w={r.w:.2f}"
-                            for i, r in enumerate(fp_results[:10])
-                        ]
-                        falcon_summary_parts.append(
-                            f"Frame {fi} (t={ts:.2f}s) — Falcon '{args.query}' "
-                            f"({fp_stats.total_ms:.0f}ms, {len(fp_results)} results):\n"
-                            + ("\n".join(det_strs) if det_strs else "  [no detections]")
-                        )
-                        print(f"  Frame {fi} (t={ts:.1f}s): {len(fp_results)} Falcon detections — {fp_stats.total_ms:.0f}ms")
-                        _crosscheck_frame(fi, fp_results)
-                    print()
+                # MLX / Metal command buffers are not thread-safe for concurrent
+                # multi-thread fanout; execute key-frame Falcon passes under a lock.
+                falcon_lock = threading.Lock()
+                for fi, ts, pil_frame in key_frames:
+                    with falcon_lock:
+                        fp_results, fp_stats = detect(pil_frame, args.query, max_new_tokens=160)
+                    det_strs = [
+                        f"  [{i+1}] score={r.score:.2f} cx={r.cx:.2f} cy={r.cy:.2f} h={r.h:.2f} w={r.w:.2f}"
+                        for i, r in enumerate(fp_results[:10])
+                    ]
+                    falcon_summary_parts.append(
+                        f"Frame {fi} (t={ts:.2f}s) — Falcon '{args.query}' "
+                        f"({fp_stats.total_ms:.0f}ms, {len(fp_results)} results):\n"
+                        + ("\n".join(det_strs) if det_strs else "  [no detections]")
+                    )
+                    print(f"  Frame {fi} (t={ts:.1f}s): {len(fp_results)} Falcon detections — {fp_stats.total_ms:.0f}ms")
+                    _crosscheck_frame(fi, fp_results)
+                print()
             else:
                 print(f"[2/{total_steps}] Falcon Perception — no frames with SAM detections to refine; skipping.")
                 print()

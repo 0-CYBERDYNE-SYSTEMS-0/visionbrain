@@ -112,11 +112,11 @@ def _default_preprocess(processor, image):
     return mx.array(inputs["pixel_values"])
 
 
-def _default_mask_to_polygon(mask, width: int, height: int):
+def _default_mask_to_polygon(mask, width: int, height: int, *, bbox_xyxy=None):
     """Default mask->polygon hook (detection_core's dependency-free tracer)."""
     from .detection_core import mask_to_polygon
 
-    return mask_to_polygon(mask, width, height)
+    return mask_to_polygon(mask, width, height, bbox_xyxy=bbox_xyxy)
 
 
 class LiveSamTracker:
@@ -295,7 +295,17 @@ class LiveSamTracker:
             if task == "segment" and masks is not None and i < len(masks):
                 mask = masks[i]
                 if self._mask_to_polygon is not None:
-                    polygon = self._mask_to_polygon(mask, width, height)
+                    if self._mask_to_polygon is _default_mask_to_polygon:
+                        polygon = _default_mask_to_polygon(
+                            mask, width, height, bbox_xyxy=box[:4]
+                        )
+                    else:
+                        try:
+                            polygon = self._mask_to_polygon(
+                                mask, width, height, bbox_xyxy=box[:4]
+                            )
+                        except TypeError:
+                            polygon = self._mask_to_polygon(mask, width, height)
                     if polygon:
                         item["polygon"] = polygon
             items.append(item)

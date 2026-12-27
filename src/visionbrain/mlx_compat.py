@@ -79,11 +79,8 @@ def ensure_scaled_linear_quantization() -> None:
             mode: str = "affine",
             quantize_input: bool = False,
         ):
-            out_features, in_features = self.weight.shape
-            ql = QuantizedScaledLinear(
-                in_features,
-                out_features,
-                bias=False,
+            ql = QuantizedScaledLinear.from_linear(
+                self,
                 group_size=group_size,
                 bits=bits,
                 mode=mode,

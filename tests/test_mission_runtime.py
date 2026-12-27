@@ -638,7 +638,14 @@ def test_watch_requires_explicit_current_binding_and_uses_a_leased_target(tmp_pa
             assert missing["error"]["code"] == "source_rebind_required"
             explicit = await _resume(runtime, snapshot, request_id="watch-rebind", args={"source_binding": {"source_id": binding.source_id, "source_epoch": binding.source_epoch}})
             assert explicit["ok"]
-            persisted = await _wait_for(lambda: (store.get_mission(snapshot["mission_id"]) if store.get_mission(snapshot["mission_id"]).get("watch_lease") else None))
+            mission_id = snapshot["mission_id"]
+            # The lease is persisted before cycle completion advances the
+            # revision. Pause against the completed cycle, not an interim write.
+            await _wait_for(lambda: any(
+                event["kind"] == "cycle_finished"
+                for event in store.events_since(mission_id, 0)["events"]
+            ))
+            persisted = store.get_mission(mission_id)
             assert persisted["state"] == "running"
             assert persisted["watch_lease"]["targets"] == ["container"]
             assert watch.applied[0].source_binding == binding
@@ -701,7 +708,8 @@ def test_watch_lease_expiry_pauses_and_releases_only_that_lease(tmp_path, monkey
             await _resume(runtime, created["result"]["snapshot"], args={"source_binding": {"source_id": binding.source_id, "source_epoch": binding.source_epoch}})
             paused = await _wait_for(lambda: (store.get_mission(created["result"]["snapshot"]["mission_id"]) if store.get_mission(created["result"]["snapshot"]["mission_id"])["reason"] == "watch_lease_expired" else None))
             assert paused["state"] == "paused"
-            assert watch.released[-1] == ("lease-1", "watch_lease_expired")
+            # The database pause commits before the asynchronous lease release.
+            assert (await _wait_for(lambda: watch.released)) == [("lease-1", "watch_lease_expired")]
         finally:
             await runtime.close()
             store.close()

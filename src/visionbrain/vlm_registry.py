@@ -139,18 +139,28 @@ def _load_checkpoint(target: str):
     return model, processor, config
 
 
-def _ensure_loaded():
+def _resolve_model_id(model_key: str | None) -> str:
+    """Resolve an optional MODELS key without mutating global ``_wanted_id``."""
+    if model_key is None:
+        return _wanted_id
+    model_id = MODELS.get(model_key)
+    if model_id is None:
+        raise ValueError(f"unknown VLM {model_key!r}; expected one of {sorted(MODELS)}")
+    return model_id
+
+
+def _ensure_loaded(target_id: str | None = None):
     global _model, _processor, _config, _loaded_id
     with _lock:
-        if _loaded_id is not None and _loaded_id != _wanted_id:
-            log.info("switching VLM %s -> %s", _loaded_id, _wanted_id)
+        target = target_id or _wanted_id
+        if _loaded_id is not None and _loaded_id != target:
+            log.info("switching VLM %s -> %s", _loaded_id, target)
             # Frees only once every holder released — an engine holding the
             # same checkpoint keeps it resident across the switch.
             HOST.release(_loaded_id)
             _model = _processor = _config = None
             _loaded_id = None
         if _model is None:
-            target = _wanted_id
             _model, _processor, _config = HOST.acquire(
                 target, lambda: _load_checkpoint(target)
             )
@@ -158,10 +168,17 @@ def _ensure_loaded():
         return _model, _processor, _config
 
 
-def _generate(user_text: str, image, max_tokens: int) -> str:
+def _generate(
+    user_text: str,
+    image,
+    max_tokens: int,
+    *,
+    model_key: str | None = None,
+) -> str:
     """Generate through the shared VLM registry under its native-call lock."""
+    target = _resolve_model_id(model_key)
     with _generation_lock:
-        model, processor, config = _ensure_loaded()
+        model, processor, config = _ensure_loaded(target)
         from mlx_vlm.generate import generate
         from mlx_vlm.prompt_utils import apply_chat_template
 
@@ -214,8 +231,16 @@ def ask(
     detections: list[dict] | None = None,
     prompts: list[str] | None = None,
     image=None,
+    *,
+    model_key: str | None = None,
 ) -> str:
-    """Answer a question about the current frame (+ optional detector output)."""
+    """Answer a question about the current frame (+ optional detector output).
+
+    Passing ``model_key`` selects a checkpoint for this call only without
+    mutating global ``_wanted_id`` (safe for background watch loops).
+    """
+    if model_key is not None:
+        _resolve_model_id(model_key)
     if image is None:
         return (
             "No live frame available to look at. "
@@ -236,11 +261,19 @@ def ask(
     if armed:
         sections.append(f"## Armed prompts\n{', '.join(armed)}")
     sections.append(f"## Question\n{question}\n\nAnswer in at most 4 short sentences.")
-    return _generate("\n\n".join(sections), image, ASK_MAX_TOKENS)
+    return _generate("\n\n".join(sections), image, ASK_MAX_TOKENS, model_key=model_key)
 
 
-def generate_report(summary_text: str, report_type: str = "field", image=None) -> str:
+def generate_report(
+    summary_text: str,
+    report_type: str = "field",
+    image=None,
+    *,
+    model_key: str | None = None,
+) -> str:
     """Write a field/brief report on the current frame + detector summary."""
+    if model_key is not None:
+        _resolve_model_id(model_key)
     summary = (summary_text or "").strip()
     # An unframed summary reads as a prose hint, and both Gemma and LFM answer
     # it by inventing per-object breakdowns. Stating it is verbatim and
@@ -266,4 +299,4 @@ def generate_report(summary_text: str, report_type: str = "field", image=None) -
         f"Be factual and brief; describe the scene as well as the detector output.\n\n"
         f"{detector_block}"
     )
-    return _generate(user_text, image, REPORT_MAX_TOKENS)
+    return _generate(user_text, image, REPORT_MAX_TOKENS, model_key=model_key)

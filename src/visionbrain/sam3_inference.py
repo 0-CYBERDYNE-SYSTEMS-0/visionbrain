@@ -177,9 +177,8 @@ def predict_multi_fast(
             continue
         kept_index = np.flatnonzero(keep)
         boxes = boxes[keep]
-        boxes[:, [0, 2]] *= W
-        boxes[:, [1, 3]] *= H
-        boxes = np.clip(boxes, 0, max(H, W))
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]] * W, 0, W)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]] * H, 0, H)
         picked = nms(
             DetectionResult(boxes=boxes, masks=np.arange(len(boxes)), scores=scores[keep])
         )
@@ -205,6 +204,129 @@ def predict_multi_fast(
         scores=np.concatenate(all_scores),
         labels=all_labels,
     )
+
+
+def detect_with_backbone_fast(
+    predictor,
+    backbone_features,
+    prompts: list[str],
+    image_size: tuple[int, int],
+    threshold: float,
+    *,
+    encoder_cache: Optional[dict] = None,
+    with_masks: bool = True,
+):
+    """Run SAM 3.1 detection on pre-computed backbone features with optional masks.
+
+    Matches ``_detect_with_backbone`` when ``with_masks=True`` while suppressing
+    duplicates before mask resize; when ``with_masks=False`` skips the mask
+    decoder entirely and returns ``masks=None``.
+    """
+    import mlx.core as mx
+    from mlx_vlm.models.sam3.generate import DetectionResult, _resize_masks, _sigmoid, nms
+
+    try:
+        from mlx_vlm.models.sam3_1.generate import _get_det_features, _run_detr_encoder
+    except ImportError:
+        from mlx_vlm.models.sam3.generate import _get_det_features, _run_detr_encoder
+
+    det = predictor.model.detector_model
+    src, pos_flat, det_features, spatial = _get_det_features(
+        predictor.model, backbone_features
+    )
+    H_f, W_f = spatial
+    W, H = (
+        (int(image_size[0]), int(image_size[1]))
+        if isinstance(image_size, tuple)
+        else (int(image_size[1]), int(image_size[0]))
+    )
+    eff_threshold = threshold or predictor.score_threshold
+
+    all_boxes, all_masks, all_scores, all_labels = [], [], [], []
+    for prompt in prompts:
+        inputs_embeds, attention_mask = predictor._get_input_embeddings(prompt)
+        cached = encoder_cache.get(prompt) if encoder_cache is not None else None
+        if cached is not None:
+            encoded = cached["encoded"]
+        else:
+            encoded = _run_detr_encoder(
+                predictor.model, src, pos_flat, inputs_embeds, attention_mask
+            )
+            if encoder_cache is not None:
+                encoder_cache[prompt] = {"encoded": encoded}
+
+        hs, ref_boxes, presence_logits = det.detr_decoder(
+            vision_features=encoded,
+            inputs_embeds=inputs_embeds,
+            vision_pos_encoding=pos_flat,
+            text_mask=attention_mask,
+            spatial_shape=(H_f, W_f),
+        )
+        cx, cy, w, h = (ref_boxes[-1][..., i] for i in range(4))
+        pred_boxes = mx.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], axis=-1)
+        pred_logits = det.dot_product_scoring(hs, inputs_embeds, attention_mask)[-1].squeeze(-1)
+        presence = presence_logits[-1]
+        pred_masks = None
+        if with_masks:
+            pred_masks = det.mask_decoder(
+                hs[-1],
+                list(det_features),
+                encoder_hidden_states=encoded,
+                prompt_features=inputs_embeds,
+                prompt_mask=attention_mask,
+            )["pred_masks"]
+            mx.eval(pred_logits, pred_boxes, pred_masks, presence)
+        else:
+            mx.eval(pred_logits, pred_boxes, presence)
+
+        logits = np.array(pred_logits if pred_logits.ndim == 2 else pred_logits[None])[0]
+        boxes = np.array(pred_boxes if pred_boxes.ndim == 3 else pred_boxes[None])[0]
+        pres = presence if presence.ndim == 2 else presence[None]
+        scores = _sigmoid(logits).squeeze() * _sigmoid(np.array(pres[0]))
+        keep = scores > eff_threshold
+        if not keep.any():
+            continue
+        kept_index = np.flatnonzero(keep)
+        boxes = boxes[keep]
+        boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]] * W, 0, W)
+        boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]] * H, 0, H)
+        picked = nms(
+            DetectionResult(boxes=boxes, masks=np.arange(len(boxes)), scores=scores[keep])
+        )
+        if with_masks:
+            queries = mx.array(kept_index[picked.masks])
+            masks = np.array(pred_masks[0][queries])
+            masks = (_resize_masks(masks, (H, W)) > 0).astype(np.uint8)
+            all_masks.append(masks)
+        all_boxes.append(picked.boxes)
+        all_scores.append(picked.scores)
+        all_labels.extend([prompt] * len(picked.scores))
+
+    if not all_scores:
+        return DetectionResult(
+            boxes=np.zeros((0, 4)),
+            masks=np.zeros((0, H, W), dtype=np.uint8) if with_masks else None,
+            scores=np.zeros((0,)),
+            labels=[],
+        )
+    return DetectionResult(
+        boxes=np.concatenate(all_boxes),
+        masks=np.concatenate(all_masks) if with_masks else None,
+        scores=np.concatenate(all_scores),
+        labels=all_labels,
+    )
+
+
+def _thumbnail_motion_delta(
+    frame_bgr: np.ndarray, prev_thumb: Optional[np.ndarray]
+) -> tuple[float, np.ndarray]:
+    """Compute normalized motion delta via a 64x36 uint8 grayscale thumbnail."""
+    small = cv2.resize(frame_bgr, (64, 36), interpolation=cv2.INTER_LINEAR)
+    thumb = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+    if prev_thumb is None:
+        return 1.0, thumb
+    delta = float(cv2.absdiff(thumb, prev_thumb).mean()) / 255.0
+    return delta, thumb
 
 
 def detect_multi(
@@ -519,6 +641,7 @@ def track_video_with_json(
     # ── Adaptive parameters ──────────────────────────────────────
     adaptive_motion: bool = False,
     motion_threshold: float = 0.03,
+    scene_cut_threshold: float = 0.25,
     propagate_frames: int = 0,
     relevance_scores: dict[int, float] | None = None,
     relevance_threshold: float = 0.2,
@@ -578,7 +701,6 @@ def track_video_with_json(
     from mlx_vlm.models.sam3_1.generate import (
         SimpleTracker,
         _get_backbone_features,
-        _detect_with_backbone,
         draw_frame,
     )
 
@@ -648,8 +770,8 @@ def track_video_with_json(
     propagated_result = None  # for mask propagation
     propagate_remaining = 0   # frames remaining in current propagation window
 
-    # Motion delta state
-    prev_gray: Optional[np.ndarray] = None
+    # Motion delta state (64x36 uint8 grayscale thumbnail)
+    prev_thumb: Optional[np.ndarray] = None
 
     # Pre-build relevance score lookup
     relevance_lookup: dict[int, float] = relevance_scores or {}
@@ -675,18 +797,18 @@ def track_video_with_json(
                     relevance_skip = True
                     skipped_frames += 1
 
-            # ── Motion delta (greyscale pixel diff between frames) ─────
+            # ── Motion delta (64x36 uint8 thumbnail on detect frames) ──
             motion_skip = False
-            if adaptive_motion and not is_detect_frame and prev_gray is not None:
-                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-                delta = float(np.abs(gray.astype(float) - prev_gray.astype(float)).mean() / 255.0)
-                if delta < motion_threshold:
-                    motion_skip = True
-                    skipped_frames += 1
-                prev_gray = gray
-            else:
-                if prev_gray is None:
-                    prev_gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            scene_cut = False
+            cur_thumb: Optional[np.ndarray] = None
+            if adaptive_motion and is_detect_frame and not relevance_skip:
+                delta, cur_thumb = _thumbnail_motion_delta(frame_bgr, prev_thumb)
+                if prev_thumb is not None:
+                    if latest_result is not None and delta < motion_threshold:
+                        motion_skip = True
+                        skipped_frames += 1
+                    elif delta >= scene_cut_threshold:
+                        scene_cut = True
 
             # ── Propagated result from previous detect frame ───────────
             # If we're in a propagation window, reuse last detection
@@ -699,21 +821,24 @@ def track_video_with_json(
             should_process = is_detect_frame and not relevance_skip and not motion_skip
 
             if should_process:
-                frame_pil = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-                inputs = processor.preprocess_image(frame_pil)
-                pixel_values = mx.array(inputs["pixel_values"])
+                if cur_thumb is not None:
+                    prev_thumb = cur_thumb
 
-                if detect_count % backbone_every == 0 or backbone_cache is None:
+                if detect_count % backbone_every == 0 or backbone_cache is None or scene_cut:
+                    frame_pil = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                    inputs = processor.preprocess_image(frame_pil)
+                    pixel_values = mx.array(inputs["pixel_values"])
                     backbone_cache = _get_backbone_features(model, pixel_values)
                     encoder_cache.clear()
 
-                result = _detect_with_backbone(
+                result = detect_with_backbone_fast(
                     predictor,
                     backbone_cache,
                     prompts,
-                    frame_pil.size,
+                    (W, H),
                     threshold,
                     encoder_cache=encoder_cache,
+                    with_masks=write_video,
                 )
                 latest_result = tracker.update(result)
                 detect_count += 1
@@ -725,6 +850,7 @@ def track_video_with_json(
             # Annotate only frames with fresh detections, unless explicit
             # propagation is active for this frame. Skipped entirely when
             # write_video=False since rendering dominates the pipeline cost.
+            display_result = None
             if writer is not None:
                 display_result = _display_result_for_frame(
                     should_process=should_process,
@@ -848,7 +974,10 @@ def track_video_with_json(
             if fi % 40 == 0:
                 elapsed = time.perf_counter() - t_start
                 fps_actual = (fi + 1) / elapsed if elapsed > 0 else 0
-                n_dets = len(display_result.scores) if display_result else 0
+                active_res = display_result if display_result is not None else (
+                    latest_result if should_process else None
+                )
+                n_dets = len(active_res.scores) if active_res is not None else 0
                 skip_str = f" | {skipped_frames} skipped" if skipped_frames else ""
                 print(f"  Frame {fi}/{total_frames}: {n_dets} det, {fps_actual:.1f} fps{skip_str}", flush=True)
 
@@ -898,54 +1027,6 @@ def track_video_with_json(
         output_path=output_path if write_video else "",
     )
     return stats, all_frames
-
-
-def track_realtime(
-    camera_or_video: str,
-    prompts: list[str],
-    *,
-    threshold: float = 0.15,
-    detect_every: int = 15,
-    recompute_backbone_every: int = 30,
-    update_memory_every: int = 3,
-    resolution: int = 1008,
-) -> None:
-    """Real-time tracking from camera (0) or video file.
-
-    Optimizations:
-    - Backbone caching: skip ViT on intermediate frames (~67ms saved per frame)
-    - Tracker propagation: use memory attention + mask decoder instead of DETR
-    - Only re-runs DETR every detect_every frames
-
-    Press 'q' in the display window to quit.
-
-    Args:
-        camera_or_video: "0" for webcam, or path to video file
-        prompts: text prompts to track
-        threshold: detection confidence
-        detect_every: run DETR detection every N inference frames
-        recompute_backbone_every: re-run ViT backbone every N frames
-        update_memory_every: update tracker memory every N propagation frames
-        resolution: input resolution (1008 = native)
-    """
-    from mlx_vlm.models.sam3_1.generate import track_video_realtime as _track_realtime
-
-    if not sam31_available():
-        raise RuntimeError(
-            "SAM 3.1 weights not cached. Run:\n"
-            "  huggingface-cli download mlx-community/sam3.1-bf16\n"
-            "Then restart this session."
-        )
-
-    _track_realtime(
-        video_path=camera_or_video,
-        prompts=prompts,
-        threshold=threshold,
-        detect_every=detect_every,
-        recompute_backbone_every=recompute_backbone_every,
-        update_memory_every=update_memory_every,
-        resolution=resolution,
-    )
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1021,60 +1102,6 @@ def _concat_segments(
     return output_path
 
 
-def _iou_match_track_ids(
-    prev_chunk_last_frame: list[dict],
-    next_chunk_first_frame: list[dict],
-    iou_threshold: float = 0.3,
-) -> dict[int, int]:
-    """Match track IDs between the last frame of one chunk and the first frame
-    of the next using bounding-box IoU.
-
-    Returns a mapping: {old_track_id: new_track_id} for objects that
-    appear in both frames with sufficient overlap.
-    """
-    from collections import defaultdict
-
-    id_map: dict[int, int] = {}
-
-    if not prev_chunk_last_frame or not next_chunk_first_frame:
-        return id_map
-
-    for prev_det in prev_chunk_last_frame:
-        px1, py1, px2, py2 = prev_det["bbox_xyxy"]
-        p_area = (px2 - px1) * (py2 - py1)
-        if p_area <= 0:
-            continue
-
-        best_iou = 0.0
-        best_next_id = -1
-
-        for next_det in next_chunk_first_frame:
-            nx1, ny1, nx2, ny2 = next_det["bbox_xyxy"]
-            n_area = (nx2 - nx1) * (ny2 - ny1)
-            if n_area <= 0:
-                continue
-
-            # Intersection
-            ix1 = max(px1, nx1)
-            iy1 = max(py1, ny1)
-            ix2 = min(px2, nx2)
-            iy2 = min(py2, ny2)
-            if ix2 <= ix1 or iy2 <= iy1:
-                continue
-            inter = (ix2 - ix1) * (iy2 - iy1)
-            union = p_area + n_area - inter
-            iou = inter / union if union > 0 else 0
-
-            if iou > best_iou:
-                best_iou = iou
-                best_next_id = next_det["track_id"]
-
-        if best_iou >= iou_threshold and best_next_id >= 0:
-            id_map[prev_det["track_id"]] = best_next_id
-
-    return id_map
-
-
 def track_video_chunked(
     video_path: str,
     prompts: list[str],
@@ -1088,9 +1115,11 @@ def track_video_chunked(
     resolution: int = 1008,
     opacity: float = 0.6,
     contour_thickness: int = 2,
+    write_video: bool = True,
     # Adaptive parameters (forwarded to track_video_with_json)
     adaptive_motion: bool = False,
     motion_threshold: float = 0.03,
+    scene_cut_threshold: float = 0.25,
     propagate_frames: int = 0,
     relevance_scores: dict[int, float] | None = None,
     relevance_threshold: float = 0.2,
@@ -1212,25 +1241,18 @@ def track_video_chunked(
     tmpdir = tempfile.mkdtemp(prefix="vb_chunk_", dir="/tmp")
     all_frame_data: list[dict] = []
     all_video_segments: list[str] = []
-    global_track_offset = 0
-    track_id_mapping: dict[int, int] = {}  # local chunk ID → global ID
-    next_global_id = 0
-
-    # Track the maximum track ID we've seen for remapping
+    seen_frame_indices: set[int] = set()
     max_track_id_seen = -1
 
     try:
         for chunk_idx, (chunk_start, chunk_end, chunk_label) in enumerate(time_ranges):
             chunk_dur = chunk_end - chunk_start
-            # Add overlap on the end (except for the last chunk)
-            if chunk_idx < len(time_ranges) - 1:
-                effective_dur = chunk_dur + overlap_duration
-            else:
-                effective_dur = chunk_dur
+            is_last_chunk = chunk_idx >= len(time_ranges) - 1
+            effective_dur = chunk_dur if is_last_chunk else chunk_dur + overlap_duration
 
             print(f"\n  ── Chunk {chunk_idx + 1}/{len(time_ranges)}: "
                   f"{chunk_start:.1f}s – {chunk_end:.1f}s ({chunk_label}, "
-                  f"+{overlap_duration}s overlap)" if chunk_idx < len(time_ranges) - 1 else
+                  f"+{overlap_duration}s overlap)" if not is_last_chunk else
                   f"  ── Chunk {chunk_idx + 1}/{len(time_ranges)}: "
                   f"{chunk_start:.1f}s – {chunk_end:.1f}s ({chunk_label})")
 
@@ -1247,7 +1269,7 @@ def track_video_chunked(
                 chunk_stats, chunk_frames = track_video_with_json(
                     seg_path,
                     prompts,
-                    output_path=seg_out,
+                    output_path=seg_out if write_video else None,
                     json_path=seg_json,
                     model_path=model_path,
                     threshold=threshold,
@@ -1256,8 +1278,10 @@ def track_video_chunked(
                     resolution=resolution,
                     opacity=opacity,
                     contour_thickness=contour_thickness,
+                    write_video=write_video,
                     adaptive_motion=adaptive_motion,
                     motion_threshold=motion_threshold,
+                    scene_cut_threshold=scene_cut_threshold,
                     propagate_frames=propagate_frames,
                     relevance_scores=None,  # Per-chunk, we skip relevance filtering
                     relevance_threshold=relevance_threshold,
@@ -1269,58 +1293,47 @@ def track_video_chunked(
                 # Continue with next chunk rather than failing the whole job
                 continue
 
-            all_video_segments.append(seg_out)
+            if write_video:
+                all_video_segments.append(seg_out)
 
-            # ── Merge detections ──────────────────────────────────────────
-            cap = cv2.VideoCapture(video_path)
-            video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-            cap.release()
-
-            chunk_start_frame = int(chunk_start * video_fps)
-
-            # Frame index offset and track ID remapping
-            prev_chunk_last_dets = (
-                all_frame_data[-1]["detections"]
-                if all_frame_data and all_frame_data[-1]["detections"]
-                else []
-            )
+            # ── Merge detections (dedup overlap + linear global track IDs) ─
+            chunk_start_frame = int(round(chunk_start * fps))
+            chunk_end_frame = int(round(chunk_end * fps))
+            chunk_offset = max_track_id_seen + 1
+            chunk_max_global = max_track_id_seen
 
             for fd in chunk_frames:
-                # Adjust frame index and timestamp to global coordinates
-                fd["frame_index"] += chunk_start_frame
-                fd["timestamp"] = round(fd["timestamp"] + chunk_start, 3)
+                global_fi = int(fd["frame_index"]) + chunk_start_frame
+                global_ts = round(float(fd["timestamp"]) + chunk_start, 3)
 
-                # Remap track IDs to be globally unique
+                # Trim trailing overlap frames owned by the next chunk.
+                if not is_last_chunk and (global_fi >= chunk_end_frame or global_ts >= chunk_end):
+                    continue
+                if global_fi in seen_frame_indices:
+                    continue
+                seen_frame_indices.add(global_fi)
+
+                fd["frame_index"] = global_fi
+                fd["timestamp"] = global_ts
                 for det in fd["detections"]:
-                    local_id = det["track_id"]
-                    # Simple offset mapping: add max_track_id_seen + 1
-                    det["track_id"] = local_id + max_track_id_seen + 1
+                    new_id = int(det["track_id"]) + chunk_offset
+                    det["track_id"] = new_id
+                    if new_id > chunk_max_global:
+                        chunk_max_global = new_id
 
                 all_frame_data.append(fd)
 
-            # Update max track ID for next chunk
-            if chunk_frames:
-                max_local_id = max(
-                    d["track_id"]
-                    for fd in chunk_frames
-                    for d in fd["detections"]
-                ) if any(fd["detections"] for fd in chunk_frames) else 0
-                max_track_id_seen += max_local_id + 1
-
-            # Free model cache to reduce pressure for next chunk
-            # (model will be re-loaded on next call to _ensure_sam31)
-            # We intentionally do NOT clear _sam_model_cache here because
-            # re-loading weights from disk is ~2-3 seconds and we want to
-            # keep the model hot between chunks.
+            max_track_id_seen = chunk_max_global
 
         # ── Concatenate annotated video segments ───────────────────────────
-        if len(all_video_segments) > 1:
-            print(f"\n  Concatenating {len(all_video_segments)} video segments...")
-            _concat_segments(all_video_segments, output_path)
-            print(f"  → Merged video: {output_path}")
-        elif len(all_video_segments) == 1:
-            shutil.copy2(all_video_segments[0], output_path)
-            print(f"  → Single-chunk video: {output_path}")
+        if write_video:
+            if len(all_video_segments) > 1:
+                print(f"\n  Concatenating {len(all_video_segments)} video segments...")
+                _concat_segments(all_video_segments, output_path)
+                print(f"  → Merged video: {output_path}")
+            elif len(all_video_segments) == 1:
+                shutil.copy2(all_video_segments[0], output_path)
+                print(f"  → Single-chunk video: {output_path}")
 
         # ── Compute aggregate stats ─────────────────────────────────────────
         cap = cv2.VideoCapture(video_path)
@@ -1376,6 +1389,6 @@ def track_video_chunked(
         processed_frames=len(all_frame_data),
         fps=round(fps, 1),
         unique_objects=len(unique_track_ids),
-        output_path=output_path,
+        output_path=output_path if write_video else "",
     )
     return stats, all_frame_data

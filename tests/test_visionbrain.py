@@ -1271,6 +1271,15 @@ class TestModelHost:
 class TestSupervisionBridge:
     """Compact-mask cache: round-trip, eviction, no id-reuse contamination."""
 
+    @pytest.fixture(autouse=True)
+    def _require_supervision(self):
+        # supervision is an optional dependency not required for minimal CI or
+        # bridge-only hosts; skip cleanly instead of failing collection/runtime.
+        pytest.importorskip(
+            "supervision",
+            reason="optional supervision dependency is not installed in minimal CI / bridge hosts",
+        )
+
     @staticmethod
     def _detections_with_mask(second_row_active=False):
         import numpy as np
@@ -1679,10 +1688,10 @@ class TestLiveTracking:
 
     def test_backbone_cache_respects_backbone_every(self):
         tracker, _det, bb_calls = self._make_tracker(backbone_every=2)
-        for f in range(1, 7):  # detect ticks 0,2,4 → backbone recomputes on each
+        for f in range(1, 7):  # detect passes 0,1,2 → backbone refreshes on 0 and 2
             tracker.step("img", ["plane"], "detect", 200, 200,
                          frame_id=f, timestamp_ms=f * 100)
-        assert len(bb_calls) == 3
+        assert len(bb_calls) == 2
 
     def test_empty_scene_keeps_detect_every_throttle(self):
         """A detect that finds nothing must not force a full detect every

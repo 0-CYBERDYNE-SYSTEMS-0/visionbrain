@@ -14,8 +14,9 @@ safe to use and test on any host.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional, Sequence
 
 log = logging.getLogger("visionbrain.detection_core")
 
@@ -301,23 +302,80 @@ def merge_validate(
     return overlay, llm, stats
 
 
+def _slice_mask_roi(
+    m: Any, bbox_xyxy: Optional[Sequence[float]]
+) -> tuple[Any, int, int, bool]:
+    """Return a zero-copy 2D ROI view of *m* from pixel-space ``bbox_xyxy``."""
+    if bbox_xyxy is None or len(bbox_xyxy) < 4:
+        return m, 0, 0, False
+    mh, mw = m.shape
+    x1, y1, x2, y2 = (
+        float(bbox_xyxy[0]),
+        float(bbox_xyxy[1]),
+        float(bbox_xyxy[2]),
+        float(bbox_xyxy[3]),
+    )
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    rx1 = max(0, int(math.floor(x1)) - 1)
+    ry1 = max(0, int(math.floor(y1)) - 1)
+    rx2 = min(mw, int(math.ceil(x2)) + 1)
+    ry2 = min(mh, int(math.ceil(y2)) + 1)
+    if rx2 <= rx1 or ry2 <= ry1 or (rx1 == 0 and ry1 == 0 and rx2 == mw and ry2 == mh):
+        return m, 0, 0, False
+    return m[ry1:ry2, rx1:rx2], rx1, ry1, True
+
+
+def _rows_to_normalized_polygon(
+    ys_list: list[int],
+    left_list: list[int],
+    right_list: list[int],
+    width: int,
+    height: int,
+) -> list[list[float]]:
+    sx = max(1.0, float(width))
+    sy = max(1.0, float(height))
+    n = len(ys_list)
+    out = [
+        [
+            round(max(0.0, min(1.0, float(left_list[k]) / sx)), 4),
+            round(max(0.0, min(1.0, float(ys_list[k]) / sy)), 4),
+        ]
+        for k in range(n)
+    ]
+    out.extend(
+        [
+            round(max(0.0, min(1.0, float(right_list[k]) / sx)), 4),
+            round(max(0.0, min(1.0, float(ys_list[k]) / sy)), 4),
+        ]
+        for k in range(n - 1, -1, -1)
+    )
+    return out
+
+
 def mask_to_polygon(
     mask: Any,
     width: int,
     height: int,
     max_points: int = 48,
+    *,
+    bbox_xyxy: Optional[Sequence[float]] = None,
 ) -> Optional[list[list[float]]]:
     """Extract a normalized outline polygon from a binary mask.
 
     Traces per-row pixel runs (leftmost/rightmost true pixel) top-down then
     back up — a dependency-free contour approximation suited to the blobby
-    single-object masks SAM produces. Mask pixel coordinates are resolved
-    against ``(width, height)``, so callers must pass the mask's own frame
-    dimensions (SAM masks arrive frame-sized).
+    single-object masks SAM produces. When ``bbox_xyxy`` (pixel space) is
+    provided, slices a zero-copy ROI first so 4K masks scan only the object's
+    footprint while producing bit-exact identical coordinates.
 
     Returns ``[[x, y], ...]`` normalized to 0-1 and rounded to 4 decimals, or
     ``None`` when the mask is empty/invalid or numpy is unavailable.
     """
+    if mask is None:
+        return None
     try:
         import numpy as np
     except ImportError:
@@ -326,32 +384,295 @@ def mask_to_polygon(
     m = np.asarray(mask)
     if m.ndim != 2 or m.size == 0:
         return None
-    m = m != 0
-    true_rows = np.nonzero(m.any(axis=1))[0]
+
+    sub, rx1, ry1, sliced = _slice_mask_roi(m, bbox_xyxy)
+    true_rows = np.flatnonzero(sub.any(axis=1))
+    if true_rows.size == 0 and sliced:
+        sub, rx1, ry1 = m, 0, 0
+        true_rows = np.flatnonzero(sub.any(axis=1))
     if true_rows.size == 0:
         return None
 
     # Subsample rows so the emitted polygon stays bounded on wire + canvas.
     max_points = max(6, int(max_points))
     step = max(1, true_rows.size // (max_points // 2))
-    sampled = true_rows[::step].tolist()
-    if sampled[-1] != int(true_rows[-1]):
-        sampled.append(int(true_rows[-1]))
+    sampled_idx = true_rows[::step]
+    if sampled_idx[-1] != true_rows[-1]:
+        sampled_idx = np.append(sampled_idx, true_rows[-1])
 
-    left: list[int] = []
-    right: list[int] = []
-    for r in sampled:
-        cols = np.nonzero(m[r])[0]
-        left.append(int(cols[0]))
-        right.append(int(cols[-1]))
+    rows_slice = sub[sampled_idx]
+    if rows_slice.dtype != np.bool_:
+        rows_slice = rows_slice != 0
+    left = np.argmax(rows_slice, axis=1) + rx1
+    right = (rows_slice.shape[1] - 1) - np.argmax(rows_slice[:, ::-1], axis=1) + rx1
+    ys = sampled_idx + ry1
 
-    poly = [[left[k], int(sampled[k])] for k in range(len(sampled))]
-    poly += [[right[k], int(sampled[k])] for k in range(len(sampled) - 1, -1, -1)]
+    return _rows_to_normalized_polygon(
+        ys.tolist(), left.tolist(), right.tolist(), width, height
+    )
+
+
+def mask_to_contour_polygon(
+    mask: Any,
+    width: int,
+    height: int,
+    *,
+    max_points: int = 48,
+    bbox_xyxy: Optional[Sequence[float]] = None,
+) -> Optional[list[list[float]]]:
+    """Extract a simplified external contour polygon from a binary mask.
+
+    Uses OpenCV ``findContours`` + ``approxPolyDP`` over a zero-copy ROI when
+    available, falling back cleanly to :func:`mask_to_polygon` when OpenCV is
+    absent or the mask contour has fewer than 3 vertices.
+    """
+    if mask is None:
+        return None
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+
+    m = np.asarray(mask)
+    if m.ndim != 2 or m.size == 0:
+        return None
+
+    try:
+        import cv2
+    except ImportError:
+        return mask_to_polygon(
+            m, width, height, max_points=max_points, bbox_xyxy=bbox_xyxy
+        )
+
+    sub, rx1, ry1, sliced = _slice_mask_roi(m, bbox_xyxy)
+    if not sub.any():
+        if not sliced or not m.any():
+            return None
+        sub, rx1, ry1 = m, 0, 0
+
+    if sub.dtype == np.uint8:
+        bin_u8 = np.ascontiguousarray(sub)
+    else:
+        bin_u8 = np.ascontiguousarray(sub != 0, dtype=np.uint8)
+
+    contours, _ = cv2.findContours(bin_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+
+    largest = max(contours, key=lambda c: (cv2.contourArea(c), len(c)))
+    cap = max(6, int(max_points))
+    approx = largest
+    if len(approx) > cap:
+        peri = cv2.arcLength(largest, True)
+        if peri > 0:
+            eps = 0.002
+            while len(approx) > cap and eps <= 0.25:
+                approx = cv2.approxPolyDP(largest, eps * peri, True)
+                eps *= 1.6
+
+    pts = approx.reshape(-1, 2)
+    if len(pts) > cap:
+        idx = np.linspace(0, len(pts) - 1, num=cap, dtype=int)
+        pts = pts[idx]
+    if len(pts) < 3:
+        return mask_to_polygon(
+            m, width, height, max_points=cap, bbox_xyxy=bbox_xyxy
+        )
 
     sx = max(1.0, float(width))
     sy = max(1.0, float(height))
+    return [
+        [
+            round(max(0.0, min(1.0, float(x + rx1) / sx)), 4),
+            round(max(0.0, min(1.0, float(y + ry1) / sy)), 4),
+        ]
+        for x, y in pts.tolist()
+    ]
 
-    def _norm(value: int, span: float) -> float:
-        return round(max(0.0, min(1.0, float(value) / span)), 4)
 
-    return [[_norm(x, sx), _norm(y, sy)] for x, y in poly]
+def _parse_coco_rle_counts(rle: dict[str, Any]) -> tuple[int, int, list[int]]:
+    """Parse compressed (LEB128 str/bytes) or uncompressed COCO RLE into runs."""
+    if not isinstance(rle, dict) or "size" not in rle or "counts" not in rle:
+        raise ValueError("COCO RLE must be a dict with 'size' and 'counts'")
+    size = rle["size"]
+    if not isinstance(size, (list, tuple)) or len(size) != 2:
+        raise ValueError("COCO RLE 'size' must be a 2-element [height, width]")
+    h, w = int(size[0]), int(size[1])
+    raw = rle["counts"]
+    if isinstance(raw, (str, bytes, bytearray)):
+        buf = raw.encode("ascii") if isinstance(raw, str) else bytes(raw)
+        cnts: list[int] = []
+        n = len(buf)
+        p = 0
+        while p < n:
+            x = 0
+            k = 0
+            more = 1
+            while more and p < n:
+                c = buf[p] - 48
+                x |= (c & 0x1F) << (5 * k)
+                more = c & 0x20
+                p += 1
+                k += 1
+                if not more and (c & 0x10):
+                    x |= -(1 << (5 * k))
+            if len(cnts) > 2:
+                x += cnts[-2]
+            cnts.append(x)
+        return h, w, cnts
+    return h, w, [int(v) for v in raw]
+
+
+def decode_coco_rle(rle: dict[str, Any]) -> Any:
+    """Decode a compressed or uncompressed COCO RLE mask using pure NumPy.
+
+    Returns a ``(H, W)`` ``uint8`` binary mask (values 0/1) bit-identical to
+    ``pycocotools.mask.decode``.
+    """
+    import numpy as np
+
+    h, w, cnts = _parse_coco_rle_counts(rle)
+    if h <= 0 or w <= 0:
+        return np.zeros((max(0, h), max(0, w)), dtype=np.uint8)
+    total = h * w
+    out = np.zeros(total, dtype=np.uint8)
+    if len(cnts) < 2:
+        return out.reshape((h, w), order="F")
+
+    n_fg = len(cnts) // 2
+    if n_fg <= 8192:
+        starts = np.cumsum(np.asarray(cnts, dtype=np.int64))
+        fg_starts = starts[0 : 2 * n_fg : 2].tolist()
+        fg_lens = cnts[1 : 2 * n_fg : 2]
+        for s_idx, length in zip(fg_starts, fg_lens):
+            if length > 0 and s_idx < total:
+                end = s_idx + length
+                out[s_idx : end if end < total else total] = 1
+        return out.reshape((h, w), order="F")
+
+    vals = np.zeros(len(cnts), dtype=np.uint8)
+    vals[1::2] = 1
+    flat = np.repeat(vals, np.asarray(cnts, dtype=np.int64))
+    if flat.size < total:
+        out[: flat.size] = flat
+        return out.reshape((h, w), order="F")
+    return flat[:total].reshape((h, w), order="F")
+
+
+def rle_to_polygon_fast(
+    rle: dict[str, Any],
+    *,
+    max_points: int = 48,
+) -> Optional[list[list[float]]]:
+    """Extract a normalized polygon directly from COCO RLE without full-canvas decode.
+
+    Decodes sparse foreground column strips directly into per-row min/max
+    bounds (O(H) memory instead of O(H*W)), matching :func:`mask_to_polygon`
+    bit-for-bit on the decoded mask.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+
+    try:
+        h, w, cnts = _parse_coco_rle_counts(rle)
+    except (ValueError, TypeError):
+        return None
+    if h <= 0 or w <= 0 or len(cnts) < 2:
+        return None
+
+    total = h * w
+    starts = np.cumsum(np.asarray(cnts, dtype=np.int64))
+    n_fg = len(cnts) // 2
+    fg_starts = starts[0 : 2 * n_fg : 2]
+    fg_lens = np.asarray(cnts[1 : 2 * n_fg : 2], dtype=np.int64)
+    valid = (fg_lens > 0) & (fg_starts < total)
+    if not valid.any():
+        return None
+
+    fg_starts = fg_starts[valid]
+    fg_ends = np.minimum(fg_starts + fg_lens[valid] - 1, total - 1)
+
+    c_starts = (fg_starts // h).tolist()
+    r_starts = (fg_starts % h).tolist()
+    c_ends = (fg_ends // h).tolist()
+    r_ends = (fg_ends % h).tolist()
+
+    row_min = np.full(h, w, dtype=np.int32)
+    row_max = np.full(h, -1, dtype=np.int32)
+
+    strips_max: list[tuple[int, int, int]] = []
+    strips_min: list[tuple[int, int, int]] = []
+    for cs, rs, ce, re in zip(c_starts, r_starts, c_ends, r_ends):
+        if cs == ce:
+            strips_max.append((cs, rs, re + 1))
+            strips_min.append((cs, rs, re + 1))
+        else:
+            strips_max.append((cs, rs, h))
+            strips_min.append((cs, rs, h))
+            if ce > cs + 1:
+                strips_max.append((ce - 1, 0, h))
+                strips_min.append((cs + 1, 0, h))
+            strips_max.append((ce, 0, re + 1))
+            strips_min.append((ce, 0, re + 1))
+
+    # Columns are non-decreasing in Fortran order: forward writes yield exact
+    # per-row max_col and reverse writes yield exact per-row min_col.
+    for col, r0, r1 in strips_max:
+        row_max[r0:r1] = col
+    for col, r0, r1 in reversed(strips_min):
+        row_min[r0:r1] = col
+
+    true_rows = np.flatnonzero(row_max >= 0)
+    if true_rows.size == 0:
+        return None
+
+    max_points = max(6, int(max_points))
+    step = max(1, true_rows.size // (max_points // 2))
+    sampled_idx = true_rows[::step]
+    if sampled_idx[-1] != true_rows[-1]:
+        sampled_idx = np.append(sampled_idx, true_rows[-1])
+
+    return _rows_to_normalized_polygon(
+        sampled_idx.tolist(),
+        row_min[sampled_idx].tolist(),
+        row_max[sampled_idx].tolist(),
+        w,
+        h,
+    )
+
+
+def polygon_to_q16(
+    poly: Optional[Sequence[Sequence[float]]],
+    *,
+    max_points: Optional[int] = None,
+) -> list[int]:
+    """Quantize a normalized ``[[x, y], ...]`` polygon to flat uint16 pairs."""
+    if not poly:
+        return []
+    pts = poly[:max_points] if max_points is not None else poly
+    coords: list[int] = []
+    for pt in pts:
+        if len(pt) < 2:
+            continue
+        x = int(round(float(pt[0]) * 65535.0))
+        y = int(round(float(pt[1]) * 65535.0))
+        coords.append(0 if x < 0 else (65535 if x > 65535 else x))
+        coords.append(0 if y < 0 else (65535 if y > 65535 else y))
+    return coords
+
+
+def q16_to_polygon(q16: Optional[Sequence[int]]) -> list[list[float]]:
+    """Decode flat uint16 pairs ``[x0, y0, ...]`` back to normalized ``[[x, y], ...]``."""
+    if not q16:
+        return []
+    n = (len(q16) // 2) * 2
+    out: list[list[float]] = []
+    for i in range(0, n, 2):
+        x = int(q16[i])
+        y = int(q16[i + 1])
+        x = 0 if x < 0 else (65535 if x > 65535 else x)
+        y = 0 if y < 0 else (65535 if y > 65535 else y)
+        out.append([round(x / 65535.0, 4), round(y / 65535.0, 4)])
+    return out

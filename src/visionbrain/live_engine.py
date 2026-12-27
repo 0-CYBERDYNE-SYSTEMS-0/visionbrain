@@ -225,7 +225,7 @@ from typing import Any, Optional, Sequence
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from .detection_core import mask_to_polygon
+from .detection_core import mask_to_polygon, polygon_to_q16
 
 __all__ = [
     "router",
@@ -708,7 +708,9 @@ def validate_control(msg: Any) -> tuple[str, dict]:
     action = msg.get("type") or msg.get("action")
 
     if action == "hello":
-        return ("ignore", {})
+        raw_caps = msg.get("capabilities")
+        caps = [str(c) for c in raw_caps[:64]] if isinstance(raw_caps, list) else []
+        return ("hello", {"capabilities": caps})
 
     if action == "start":
         source = msg.get("source")
@@ -1055,15 +1057,16 @@ def _watch_loop(stop_event: threading.Event) -> None:
             if snap is None:
                 continue
             frame_id, image = snap
+            watch_model = str(cfg.get("model", "lfm"))
             try:
-                vlm_registry.set_model(str(cfg.get("model", "lfm")))
+                reply = vlm_registry.ask(
+                    "You are a video event watcher. Answer with exactly YES or NO. "
+                    "Condition: " + condition,
+                    image=image,
+                    model_key=watch_model,
+                )
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from exc
-            reply = vlm_registry.ask(
-                "You are a video event watcher. Answer with exactly YES or NO. "
-                "Condition: " + condition,
-                image=image,
-            )
             with _watch_lock:
                 _watch_model_ok = True
             first_word = str(reply).strip().split()[:1]
@@ -1278,6 +1281,23 @@ _FRAME_SENTINEL = object()
 _DETECTIONS_SENTINEL = object()
 
 
+def _serialize_detections(items: Sequence[dict], *, prefer_q16: bool = False) -> str:
+    """Serialize a detections envelope once per detect pass (float or q16 polygons)."""
+    if not prefer_q16 or not any("polygon" in it for it in items):
+        return json.dumps({"type": "detections", "items": list(items)}, separators=(",", ":"))
+    wire_items: list[dict] = []
+    for it in items:
+        poly = it.get("polygon")
+        if poly:
+            copy = dict(it)
+            copy["polygon_q16"] = polygon_to_q16(poly, max_points=64)
+            copy.pop("polygon", None)
+            wire_items.append(copy)
+        else:
+            wire_items.append(it)
+    return json.dumps({"type": "detections", "items": wire_items}, separators=(",", ":"))
+
+
 class _ClientSink:
     """One attached viewer's outbound path.
 
@@ -1294,6 +1314,7 @@ class _ClientSink:
     __slots__ = (
         "loop", "queue", "out_lock",
         "pending_frame", "pending_detections",
+        "pending_detections_json", "prefer_q16",
     )
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -1302,6 +1323,8 @@ class _ClientSink:
         self.out_lock = threading.Lock()
         self.pending_frame: Optional[bytes] = None
         self.pending_detections: Optional[list] = None
+        self.pending_detections_json: Optional[str] = None
+        self.prefer_q16: bool = False
 
     def push(self, message: Any) -> None:
         """Queue one JSON message; a dead loop just drops this sink."""
@@ -1318,7 +1341,9 @@ class _ClientSink:
         if first:
             self.push(_FRAME_SENTINEL)
 
-    def push_detections(self, items: list) -> None:
+    def push_detections(
+        self, items: list, *, pre_serialized: Optional[str] = None
+    ) -> None:
         """Accept one detection set, coalescing to the newest per viewer.
 
         An EMPTY set is a real value (it tells the client to drop stale
@@ -1328,6 +1353,7 @@ class _ClientSink:
         with self.out_lock:
             first = self.pending_detections is None
             self.pending_detections = list(items)
+            self.pending_detections_json = pre_serialized
         if first:
             self.push(_DETECTIONS_SENTINEL)
 
@@ -1567,9 +1593,13 @@ class _EngineWorker:
             }
             return True
 
+    def _snapshot_sinks(self) -> tuple["_ClientSink", ...]:
+        with _engine_lock:
+            return tuple(self.sinks)
+
     def push(self, message: Any) -> None:
         """Broadcast one outbound message (bytes or dict) to every viewer."""
-        for sink in tuple(self.sinks):
+        for sink in self._snapshot_sinks():
             sink.push(message)
 
     def push_frame(self, packed: bytes) -> None:
@@ -1581,21 +1611,26 @@ class _EngineWorker:
         frame and its sender ships that. In-order JSON messages travel via
         :meth:`push` and are never dropped.
         """
-        for sink in tuple(self.sinks):
+        for sink in self._snapshot_sinks():
             sink.push_frame(packed)
 
     def push_detections(self, items: list[dict]) -> None:
         """Broadcast one detection set with latest-wins coalescing.
 
-        Same replaceable-stream reasoning as :meth:`push_frame`: a slow
-        viewer must not accumulate old detection snapshots behind current
-        video, so each sink keeps only the newest set — INCLUDING empty
-        ones (they tell the client to drop stale boxes). Events, captures,
-        status, and request-result messages keep their in-order path via
-        :meth:`push` and are never dropped.
+        Pre-serializes the detections JSON ONCE per required capability format
+        (legacy float ``polygon`` vs compact ``polygon_q16``) across all viewers.
         """
-        for sink in tuple(self.sinks):
-            sink.push_detections(items)
+        targets = self._snapshot_sinks()
+        if not targets:
+            return
+        need_legacy = any(not s.prefer_q16 for s in targets)
+        need_q16 = any(s.prefer_q16 for s in targets)
+        legacy_json = _serialize_detections(items, prefer_q16=False) if need_legacy else None
+        q16_json = _serialize_detections(items, prefer_q16=True) if need_q16 else None
+        for sink in targets:
+            sink.push_detections(
+                items, pre_serialized=(q16_json if sink.prefer_q16 else legacy_json)
+            )
 
     # ── zone / trigger evaluation ─────────────────────────────────────────
 
@@ -1649,27 +1684,21 @@ class _EngineWorker:
             return events
         src_w, src_h = self._dims
 
-        # ── line crossings (supervision LineZone over pixel boxes) ────────
+        # ── line crossings (pure-Python 2D segment crossing over pixel boxes)
         if triggers.get("line_cross") and line_counters:
-            import numpy as np
-            import supervision as sv
-
-            xyxy = []
-            tids = []
+            px_items = []
             for it in items:
                 box = it.get("box") or [0.0, 0.0, 0.0, 0.0]
-                xyxy.append([
-                    float(box[0]) * src_w, float(box[1]) * src_h,
-                    float(box[2]) * src_w, float(box[3]) * src_h,
-                ])
-                tids.append(int(it.get("track_id", 0) or 0))
-            dets = sv.Detections(
-                xyxy=np.asarray(xyxy, dtype=np.float64),
-                tracker_id=np.asarray(tids, dtype=np.int64),
-            )
+                px_items.append({
+                    "track_id": int(it.get("track_id", 0) or 0),
+                    "box": [
+                        float(box[0]) * src_w, float(box[1]) * src_h,
+                        float(box[2]) * src_w, float(box[3]) * src_h,
+                    ],
+                })
             new_totals = dict(line_totals)
             for name, counter in line_counters.items():
-                res = counter.update(dets)
+                res = counter.update(px_items)
                 for tid in res.get("crossed_in", []):
                     events.append({
                         "kind": "line_cross", "zone": name, "track_id": int(tid),
@@ -1919,13 +1948,11 @@ class _EngineWorker:
         try:
             from mlx_vlm.models.sam3_1.generate import (
                 SimpleTracker,
-                _detect_with_backbone,
                 _get_backbone_features,
             )
         except ImportError:  # older mlx_vlm layout
             from mlx_vlm.models.sam3.generate import (  # type: ignore[no-redef]
                 SimpleTracker,
-                _detect_with_backbone,
                 _get_backbone_features,
             )
 
@@ -2100,10 +2127,11 @@ class _EngineWorker:
                         backbone_features = _get_backbone_features(
                             model, pixel_values
                         )
-                        result = _detect_with_backbone(
+                        result = _sam3.detect_with_backbone_fast(
                             predictor, backbone_features, current,
                             frame_pil.size, threshold,
                             encoder_cache={},
+                            with_masks=(task == "segment"),
                         )
                         latest = tracker.update(result)
 
@@ -2113,8 +2141,7 @@ class _EngineWorker:
                         track_ids = getattr(latest, "track_ids", None)
                         # SAM paints per-object masks in frame pixel space —
                         # MASK switch: polygons only in the segment task;
-                        # detect ships fast boxes (no per-object full-frame
-                        # mask tracing, much smaller payloads).
+                        # detect skips mask decoding and polygon tracing entirely.
                         masks = getattr(latest, "masks", None)
                         current_targets = self.get_targets()
                         items: list[dict] = []
@@ -2126,7 +2153,9 @@ class _EngineWorker:
                             )
                             polygon = None
                             if task == "segment" and masks is not None and i < len(masks):
-                                polygon = mask_to_polygon(masks[i], src_w, src_h)
+                                polygon = mask_to_polygon(
+                                    masks[i], src_w, src_h, bbox_xyxy=box
+                                )
                             item = make_item(
                                 [float(box[0]), float(box[1]), float(box[2]), float(box[3])],
                                 src_w,
@@ -2323,11 +2352,13 @@ async def _sender(websocket: WebSocket, sink: "_ClientSink") -> None:
             elif message is _DETECTIONS_SENTINEL:
                 with sink.out_lock:
                     items = sink.pending_detections
+                    encoded = sink.pending_detections_json
                     sink.pending_detections = None
+                    sink.pending_detections_json = None
                 if items is not None:
-                    await websocket.send_text(
-                        json.dumps({"type": "detections", "items": items})
-                    )
+                    if encoded is None:
+                        encoded = _serialize_detections(items, prefer_q16=sink.prefer_q16)
+                    await websocket.send_text(encoded)
             elif isinstance(message, (bytes, bytearray)):
                 # Not produced by the worker anymore; kept for robustness.
                 await websocket.send_bytes(bytes(message))
@@ -2375,7 +2406,8 @@ async def live_ws(websocket: WebSocket) -> None:
     )
 
     sink = _ClientSink(asyncio.get_running_loop())
-    _sinks.add(sink)
+    with _engine_lock:
+        _sinks.add(sink)
     sender = asyncio.create_task(_sender(websocket, sink))
 
     while True:
@@ -2398,6 +2430,10 @@ async def live_ws(websocket: WebSocket) -> None:
 
         if action == "unknown":
             await _safe_send_json(websocket, {"type": "status", "note": "unknown or invalid control"})
+            continue
+        if action == "hello":
+            if "geometry.polygon_q16.v1" in (payload.get("capabilities") or ()):
+                sink.prefer_q16 = True
             continue
         if action == "ignore":
             continue
@@ -2716,9 +2752,11 @@ async def live_ws(websocket: WebSocket) -> None:
     # Disconnect (or fatal receive error): drop this viewer's sink; the
     # engine keeps streaming to remaining viewers and stops only when the
     # LAST one leaves (or on an explicit stop/shutdown).
-    _sinks.discard(sink)
-    worker = _worker
-    if _alive(worker) and not _sinks:
+    with _engine_lock:
+        _sinks.discard(sink)
+        has_viewers = bool(_sinks)
+        worker = _worker
+    if _alive(worker) and not has_viewers:
         worker.stop_event.set()
         await asyncio.to_thread(worker.thread.join, 10.0)
     sender.cancel()
