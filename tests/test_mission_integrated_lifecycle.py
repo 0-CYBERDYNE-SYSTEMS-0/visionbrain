@@ -602,12 +602,24 @@ def test_update_brief_with_only_watch_task_applies_at_next_cycle(tmp_path, monke
         source, watch = _Source(), _RecordingWatch()
         source.available = True
         runtime, store, _planner = _runtime(tmp_path, source, watch=watch)
+        first_cycle_done = asyncio.Event()
+        continue_watch = asyncio.Event()
+        wait_interval = runtime._wait_for_watch_interval
+
+        async def hold_cycle_boundary(mission_id):
+            # The adapter records apply() before the lease and cycle commits.
+            # Hold the worker after both commits so the test sends a valid revision.
+            first_cycle_done.set()
+            await continue_watch.wait()
+            await wait_interval(mission_id)
+
+        monkeypatch.setattr(runtime, "_wait_for_watch_interval", hold_cycle_boundary)
         try:
             prepared = await _prepare_with(runtime, watch_task="detect")
             snapshot = prepared["result"]["snapshot"]
             mission_id = snapshot["mission_id"]
             assert (await _activate(runtime, snapshot))["ok"]
-            await _wait_for(lambda: watch.tasks)
+            await asyncio.wait_for(first_cycle_done.wait(), timeout=2.0)
             assert watch.tasks[0] == "detect"
             before = store.get_mission(mission_id)
             updated = await runtime.handle(
@@ -628,9 +640,11 @@ def test_update_brief_with_only_watch_task_applies_at_next_cycle(tmp_path, monke
             assert after["brief_version"] == before["brief_version"]
             assert after["execution_generation"] == before["execution_generation"]
             assert after["state"] == "running"
+            continue_watch.set()
             await _wait_for(lambda: "segment" in watch.tasks)
             assert store.get_mission(mission_id)["watch_task"] == "segment"
         finally:
+            continue_watch.set()
             await runtime.close()
             store.close()
 
