@@ -234,7 +234,11 @@ def test_update_brief_keeps_prepared_mission_waiting_without_resolving_a_source(
     asyncio.run(scenario())
 
 
-def test_brief_update_after_source_loss_reports_paused_and_never_restarts_on_frame(tmp_path):
+def test_brief_update_after_source_loss_reports_paused_and_never_restarts_on_frame(tmp_path, monkeypatch):
+    from visionbrain import mission_runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "WATCH_MIN_INTERVAL_SECONDS", 60.0)
+
     async def scenario():
         source, planner, watch = _Source(), _Planner(), _Watch()
         runtime, store, _planner = _runtime(tmp_path, source, planner, watch)
@@ -255,10 +259,39 @@ def test_brief_update_after_source_loss_reports_paused_and_never_restarts_on_fra
                 integrated=True,
             )
             assert activated["ok"]
-            await _wait_for(lambda: bool(watch.active))
+            mission_id = snapshot["mission_id"]
+            await _wait_for(lambda: bool(store.get_mission(mission_id)["watch_lease"]))
+
+            # Advance the revision in the same generation just before the
+            # disconnect transaction, as an in-flight Watch update can do.
+            transact = store.transact
+            raced = False
+
+            def transact_after_watch_update(operation):
+                nonlocal raced
+                if not raced:
+                    raced = True
+
+                    def watch_update(tx):
+                        current = tx.get_mission(mission_id)
+                        current["activity"] = "An in-flight observation completed."
+                        return tx.update_mission(
+                            current,
+                            expected_revision=current["revision"],
+                            updated_at_ms=current["updated_at_ms"],
+                        )
+
+                    transact(watch_update)
+                return transact(operation)
+
+            monkeypatch.setattr(store, "transact", transact_after_watch_update)
+            source.available = False
             await runtime.source_changed("scout-1", None, available=False)
-            paused = store.get_mission(snapshot["mission_id"])
+            paused = store.get_mission(mission_id)
+            assert raced
             assert paused["state"] == "paused"
+            assert paused["watch_lease"] is None
+            assert watch.released == [("lease-1", "source_disconnected")]
             calls_before_update = planner.calls
 
             updated = await runtime.handle(

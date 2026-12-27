@@ -3156,31 +3156,38 @@ class MissionRuntime:
     ) -> None:
         if self._closed:
             return
-        snapshot = await asyncio.to_thread(self.store.get_mission, mission_id)
-        if not self._is_current(snapshot, generation, running=True):
-            return
-        lease = snapshot.get("watch_lease")
-        updated = dict(snapshot)
-        updated["state"], updated["reason"] = state, reason
-        updated["activity"] = activity
-        updated["watch_lease"] = None
-        updated["execution_generation"] = generation + 1
-        if snapshot.get("goal_mode") == GOAL_MODE_INFERRED:
-            # Every waiting or paused state releases the lease, so no objective stays applied.
-            updated.update({
-                "working_objective": None,
-                "working_objective_reason": None,
-                "proposed_objective": None,
-                "proposed_reason": None,
-                "autotarget_status": "failed" if state == "paused" else "waiting_evidence",
-            })
-        if extra:
-            updated.update(extra)
-        committed = await self._change_snapshot(mission_id, generation, updated, "mission_waiting", {"reason": reason})
-        if committed:
+        # Read and transition in one transaction. A same-generation Watch
+        # update must not drop a source-loss transition or leave its lease live.
+        def operation(tx):
+            snapshot = tx.get_mission(mission_id)
+            if self._closed or not self._is_current(snapshot, generation, running=True):
+                return None
+            updated = dict(snapshot)
+            updated["state"], updated["reason"] = state, reason
+            updated["activity"] = activity
+            updated["watch_lease"] = None
+            updated["execution_generation"] = generation + 1
+            if snapshot.get("goal_mode") == GOAL_MODE_INFERRED:
+                # Every waiting or paused state releases the lease, so no objective stays applied.
+                updated.update({
+                    "working_objective": None,
+                    "working_objective_reason": None,
+                    "proposed_objective": None,
+                    "proposed_reason": None,
+                    "autotarget_status": "failed" if state == "paused" else "waiting_evidence",
+                })
+            if extra:
+                updated.update(extra)
+            self._update_with_event(tx, snapshot, updated, "mission_waiting", {"reason": reason}, self.clock.now_ms())
+            return {"lease_to_release": snapshot.get("watch_lease")}
+
+        result = await asyncio.to_thread(self.store.transact, operation)
+        self._publish_events(result.events)
+        if result.value is not None:
             self._interrupt_watch_pacing(mission_id)
-        if committed and lease:
-            await self._release_lease(lease, reason)
+            lease = result.value["lease_to_release"]
+            if lease:
+                await self._release_lease(lease, reason)
 
     def _persist_tool_result(
         self,
